@@ -22,11 +22,7 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <llvm/Passes/PassBuilder.h>
-#if JL_LLVM_VERSION >= 220000
 #  include <llvm/Plugins/PassPlugin.h>
-#else
-#  include <llvm/Passes/PassPlugin.h>
-#endif
 #if defined(USE_POLLY)
 #include <polly/RegisterPasses.h>
 #include <polly/LinkAllPasses.h>
@@ -173,7 +169,6 @@ typedef struct {
     // ordered list of CodeInstances emitted for this image, in the order they
     // were presented in `codeinfos`; consumed by staticdata.c to rewrite each
     // MethodInstance's `cache` field into a `next`-linked list
-    SmallVector<jl_code_instance_t*, 0> jl_ci_order;
     // coverage counters emitted into the image: (file, line, flags, symbol),
     // serialized as the `jl_image_coverage` table
     SmallVector<std::tuple<std::string, int32_t, uint32_t, std::string>, 0> jl_coverage_entries;
@@ -209,24 +204,6 @@ jl_get_llvm_cis_impl(void *native_code, size_t *num_elements, jl_code_instance_t
     for (auto &ci : map) {
         data[i++] = ci.first;
     }
-}
-
-// get the ordered list of CodeInstances that were emitted for this image, in
-// the order they appeared in `codeinfos`. staticdata.c uses this to rewrite the
-// `cache` field of each MethodInstance into a `next`-linked list.
-extern "C" JL_DLLEXPORT_CODEGEN void
-jl_get_llvm_mi_cache_order_impl(void *native_code, size_t *num_elements, jl_code_instance_t **data)
-{
-    jl_native_code_desc_t *desc = (jl_native_code_desc_t *)native_code;
-    auto &order = desc->jl_ci_order;
-
-    if (data == NULL) {
-        *num_elements = order.size();
-        return;
-    }
-
-    assert(*num_elements == order.size());
-    memcpy(data, order.data(), *num_elements * sizeof(jl_code_instance_t *));
 }
 
 // get the list of global variables managed by the compiler
@@ -279,6 +256,25 @@ extern "C" JL_DLLEXPORT_CODEGEN void jl_get_llvm_external_fns_impl(void *native_
            *num_elements * sizeof(jl_code_instance_t *));
 }
 
+// true if there is no code to put in a native image
+extern "C" JL_DLLEXPORT_CODEGEN int jl_native_code_is_empty_impl(void *native_code)
+{
+    jl_native_code_desc_t *desc = (jl_native_code_desc_t *)native_code;
+    if (!desc->jl_fvar_map.empty() || !desc->jl_sysimg_gvars.empty() ||
+        !desc->jl_external_to_llvm.empty() || !desc->jl_coverage_entries.empty())
+        return 0;
+    bool empty = true;
+    desc->TSM_ref->withModuleDo([&](Module &M) {
+        for (auto &F : M.functions()) {
+            if (!F.isDeclaration()) {
+                empty = false;
+                break;
+            }
+        }
+    });
+    return empty;
+}
+
 extern "C" JL_DLLEXPORT_CODEGEN
 LLVMOrcThreadSafeModuleRef jl_get_llvm_module_impl(void *native_code)
 {
@@ -287,6 +283,14 @@ LLVMOrcThreadSafeModuleRef jl_get_llvm_module_impl(void *native_code)
         return wrap(data->TSM_ref);
     else
         return NULL;
+}
+
+// frees native code that is not dumped, e.g. after taking its module with
+// `jl_get_llvm_module`. this drops the native code's reference to the LLVM context.
+extern "C" JL_DLLEXPORT_CODEGEN
+void jl_free_native_impl(void *native_code)
+{
+    delete (jl_native_code_desc_t*)native_code;
 }
 
 extern "C" JL_DLLEXPORT_CODEGEN
@@ -644,61 +648,10 @@ static bool canPartition(const Function &F)
 // this builds the object file portion of the sysimage files for fast startup
 // `external_linkage` create linkages between pkgimages.
 extern "C" JL_DLLEXPORT_CODEGEN
-void *jl_create_native_impl(LLVMOrcThreadSafeModuleRef llvmmod, int trim, int external_linkage, size_t world,
-                           jl_array_t *mod_array, jl_array_t *worklist, int all, jl_array_t *module_init_order, jl_array_t *ext_foreign_cis)
+void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage)
 {
-    JL_TIMING(INFERENCE, INFERENCE);
-    auto ct = jl_current_task;
-    if (!jl_compile_and_emit_func) {
-        jl_error("inference not available for generating compiled output");
-    }
-    bool timed = (ct->reentrant_timing & 1) == 0;
-    if (timed)
-        ct->reentrant_timing |= 1;
-    uint64_t compiler_start_time = 0;
-    uint8_t measure_compile_time_enabled = jl_atomic_load_relaxed(&jl_measure_compile_time_enabled);
-    if (measure_compile_time_enabled)
-        compiler_start_time = jl_hrtime();
-
-    jl_value_t **fargs;
-    JL_GC_PUSHARGS(fargs, 9);
-#ifdef _P64
-    jl_value_t *jl_array_ulong_type = jl_array_uint64_type;
-#else
-    jl_value_t *jl_array_ulong_type = jl_array_uint32_type;
-#endif
-    jl_array_t *worlds = jl_alloc_array_1d(jl_array_ulong_type, 2);
-    fargs[0] = jl_compile_and_emit_func;
-    fargs[1] = (jl_value_t*)worlds;
-    jl_array_data(worlds, size_t)[0] = jl_typeinf_world;
-    int compiler_world = 1;
-    if (trim || jl_array_data(worlds, size_t)[0] == 0 || jl_array_data(worlds, size_t)[0] == world || external_linkage)
-        compiler_world = 0;
-    jl_array_data(worlds, size_t)[compiler_world] = world; // might overwrite previous
-    worlds->dimsize[0] = 1 + compiler_world;
-    fargs[2] = jl_box_uint8(trim);
-    fargs[3] = jl_box_bool(external_linkage);
-    fargs[4] = worklist ? (jl_value_t*)worklist : jl_nothing; // worklist (or nothing)
-    fargs[5] = mod_array ? (jl_value_t*)mod_array : jl_nothing; // mod_array (or nothing)
-    fargs[6] = jl_box_bool(all);
-    fargs[7] = (jl_value_t*)module_init_order; // module_init_order
-    fargs[8] = ext_foreign_cis ? (jl_value_t*)ext_foreign_cis : jl_nothing; // ext_foreign_cis (or nothing)
-    size_t last_age = ct->world_age;
-    ct->world_age = jl_typeinf_world;
-    fargs[0] = jl_apply(fargs, 9);
-    fargs[1] = fargs[2] = fargs[3] = fargs[4] = fargs[5] = fargs[6] = fargs[7] = fargs[8] = NULL;
-    ct->world_age = last_age;
-    // the bridge returns svec(codeinfos, ci_order): the interleaved
-    // CodeInstance/CodeInfo work list to emit, and the ordered CodeInstances to
-    // store in the method caches of the output image
-    jl_value_t *result = fargs[0];
-    assert(jl_is_svec(result) && jl_svec_len(result) == 2);
-    jl_value_t *codeinfos = jl_svecref(result, 0);
-    jl_value_t *ci_order = jl_svecref(result, 1);
-    JL_TYPECHK(jl_create_native, array_any, codeinfos);
-    JL_TYPECHK(jl_create_native, array_any, ci_order);
-    auto data = (jl_native_code_desc_t *)jl_emit_native((jl_array_t*)codeinfos, (jl_array_t*)ci_order, llvmmod, NULL, external_linkage ? 1 : 0);
-    JL_GC_POP();
+    uint64_t start = jl_typeinf_timing_begin();
+    auto data = (jl_native_code_desc_t *)jl_emit_native(codeinfos, NULL, NULL, external_linkage ? 1 : 0);
 
     // move everything inside, now that we've merged everything
     // (before adding the exported headers)
@@ -737,13 +690,7 @@ void *jl_create_native_impl(LLVMOrcThreadSafeModuleRef llvmmod, int trim, int ex
         }
     });
 
-    if (timed) {
-        if (measure_compile_time_enabled) {
-            auto end = jl_hrtime();
-            jl_atomic_fetch_add_relaxed(&jl_cumulative_compile_time, end - compiler_start_time);
-        }
-        ct->reentrant_timing &= ~1ull;
-    }
+    jl_typeinf_timing_end(start, 0);
     return data;
 }
 
@@ -762,12 +709,12 @@ const char *plt_asm_x86_64 =
     "jmpq  *${0:a}\n";
 
 const char *plt_asm_riscv64 =
-    "1b: auipc t3, %pcrel_hi(${0})\n"
+    "1:  auipc t3, %pcrel_hi(${0})\n"
     "    ld    t3, %pcrel_lo(1b)(t3)\n"
     "    jalr  t1, t3";
 
 const char *plt_asm_riscv32 =
-    "1b: auipc t3, %pcrel_hi(${0})\n"
+    "1:  auipc t3, %pcrel_hi(${0})\n"
     "    lw    t3, %pcrel_lo(1b)(t3)\n"
     "    jalr  t1, t3";
 
@@ -838,12 +785,22 @@ static Function *emit_pkg_plt_thunk(jl_codegen_output_t &out, jl_code_instance_t
     return F;
 }
 
-static jl_compiled_functions_t::iterator get_ci_equiv_compiled(jl_code_instance_t *ci JL_PROPAGATES_ROOT, jl_compiled_functions_t &compiled_functions) JL_NOTSAFEPOINT
+typedef DenseMap<jl_method_instance_t*, SmallVector<jl_code_instance_t*, 1>> jl_compiled_by_mi_t;
+
+static jl_compiled_functions_t::iterator get_ci_equiv_compiled(jl_code_instance_t *ci JL_PROPAGATES_ROOT, jl_compiled_functions_t &compiled_functions, jl_compiled_by_mi_t &by_mi) JL_NOTSAFEPOINT
 {
-    for (auto it = compiled_functions.begin(), E = compiled_functions.end(); it != E; ++it) {
-        auto codeinst = it->first;
-        if (codeinst != ci && jl_is_ci_equiv(ci, codeinst, 0))
-            return it;
+    // equivalent CodeInstances have egal defs, so they share a MethodInstance
+    jl_method_instance_t *mi = jl_get_ci_mi(ci);
+    if (by_mi.empty()) {
+        for (auto &it : compiled_functions)
+            by_mi[jl_get_ci_mi(it.first)].push_back(it.first);
+    }
+    auto candidates = by_mi.find(mi);
+    if (candidates != by_mi.end()) {
+        for (jl_code_instance_t *codeinst : candidates->second) {
+            if (codeinst != ci && jl_is_ci_equiv(ci, codeinst, 0))
+                return compiled_functions.find(codeinst);
+        }
     }
     return compiled_functions.end();
 }
@@ -878,6 +835,7 @@ static jl_code_instance_t *jl_get_ci_equiv_range(jl_code_instance_t *ci JL_PROPA
 // Static version of JuliaOJIT::linkOutput
 static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
 {
+    jl_compiled_by_mi_t by_mi;
     for (auto &[call, target] : out.call_targets) {
         auto [ci, api] = call;
         assert(api == JL_INVOKE_ARGS || api == JL_INVOKE_SPECSIG);
@@ -888,7 +846,7 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
         auto it = out.ci_funcs.find(ci);
         // Prefer a equivalent CodeInstance that we are compiling.
         if (it == out.ci_funcs.end()) {
-            auto equiv = get_ci_equiv_compiled(ci, out.ci_funcs);
+            auto equiv = get_ci_equiv_compiled(ci, out.ci_funcs, by_mi);
             if (equiv != out.ci_funcs.end())
                 it = equiv;
         }
@@ -924,7 +882,7 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
 }
 
 static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *codeinfos,
-                                      jl_array_t *ci_order, const jl_cgparams_t *cgparams,
+                                      const jl_cgparams_t *cgparams,
                                       int external_linkage) JL_CANSAFEPOINT
 {
     jl_cgparams_t target_cgparams = *cgparams;
@@ -932,17 +890,6 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     target_cgparams.sanitize_thread = jl_options.target_sanitize_thread;
     target_cgparams.sanitize_address = jl_options.target_sanitize_address;
     auto &out = *data->out;
-    // record the caller-provided ordering of CodeInstances to store in the
-    // image's method caches (see jl_get_llvm_mi_cache_order / jl_rewrite_mi_caches)
-    if (ci_order) {
-        size_t nci = jl_array_nrows(ci_order);
-        data->jl_ci_order.reserve(nci);
-        for (size_t k = 0; k < nci; k++) {
-            jl_value_t *ci = jl_array_ptr_ref(ci_order, k);
-            assert(jl_is_code_instance(ci));
-            data->jl_ci_order.push_back((jl_code_instance_t*)ci);
-        }
-    }
     // compile all methods for the current world and type-inference world
     DenseMap<jl_code_instance_t *, jl_code_info_t *> ci_infos;
     egal_set method_roots;
@@ -1054,7 +1001,7 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
 // also be used by extern consumers like GPUCompiler.jl to obtain a module containing
 // all reachable & inferrrable functions.
 extern "C" JL_DLLEXPORT_CODEGEN
-void *jl_emit_native_impl(jl_array_t *codeinfos, jl_array_t *ci_order, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int external_linkage)
+void *jl_emit_native_impl(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int external_linkage)
 {
     JL_TIMING(NATIVE_AOT, NATIVE_Create);
     ++CreateNativeCalls;
@@ -1076,7 +1023,7 @@ void *jl_emit_native_impl(jl_array_t *codeinfos, jl_array_t *ci_order, LLVMOrcTh
 
     data->TSM_ref->withModuleDo([&](Module &M) JL_CANSAFEPOINT {
         data->out = std::make_unique<jl_codegen_output_t>(M);
-        jl_emit_native_to_output(data, codeinfos, ci_order, cgparams, external_linkage);
+        jl_emit_native_to_output(data, codeinfos, cgparams, external_linkage);
     });
 
     return (void *)data;
@@ -1156,7 +1103,7 @@ static GlobalVariable *emit_ptls_table(Module &M, Type *T_size, Type *T_ptr) {
     std::array<Constant *, 3> ptls_table{
         new GlobalVariable(M, T_ptr, false, GlobalValue::ExternalLinkage, emit_pgcstack_default_func(M, T_ptr), "jl_pgcstack_func_slot"),
         new GlobalVariable(M, T_size, false, GlobalValue::ExternalLinkage, Constant::getNullValue(T_size), "jl_pgcstack_key_slot"),
-        new GlobalVariable(M, T_size, false, GlobalValue::ExternalLinkage, Constant::getNullValue(T_size), "jl_image_tls_offset"),
+        new GlobalVariable(M, T_size, false, GlobalValue::ExternalLinkage, Constant::getAllOnesValue(T_size), "jl_image_tls_offset"),
     };
     for (auto &gv : ptls_table) {
         cast<GlobalVariable>(gv)->setVisibility(GlobalValue::HiddenVisibility);
@@ -1364,7 +1311,7 @@ static inline bool verify_partitioning(const SmallVectorImpl<Partition> &partiti
     }
     for (uint32_t i = 0; i < fvars_size; i++) {
         if (fvars_partition[i] == 0) {
-            auto gv = find_if(fvars.begin(), fvars.end(), [i](auto var) { return var.second == i; });
+            auto gv = llvm::find_if(fvars, [i](auto var) { return var.second == i; });
             bad = true;
             dbgs() << "fvar " << gv->first->getName() << " at " << i << " not in any partition\n";
         }
@@ -1648,14 +1595,11 @@ static void emit_bitcode(Module &M, TargetMachine &TM, SmallVectorImpl<char> &bu
 
 static void emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf, bool asm_)
 {
+    jl_fpctrl_default_scope fpctrl_scope;
     raw_svector_ostream OS(buf);
     legacy::PassManager emitter;
     addTargetPasses(&emitter, TM.getTargetTriple(), TM.getTargetIRAnalysis());
-#if JL_LLVM_VERSION >= 180000
     auto type = asm_ ? CodeGenFileType::AssemblyFile : CodeGenFileType::ObjectFile;
-#else
-    auto type = asm_ ? CGFT_AssemblyFile : CGFT_ObjectFile;
-#endif
     if (TM.addPassesToEmitFile(emitter, OS, nullptr, type, false))
         jl_safe_printf("ERROR: target does not support generation of %s files\n",
                        asm_ ? "assembly" : "object");
@@ -1669,11 +1613,7 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
     AOTOutputs out;
     auto TM = std::unique_ptr<TargetMachine>(
         SourceTM.getTarget().createTargetMachine(
-#if JL_LLVM_VERSION < 210000
-            SourceTM.getTargetTriple().str(),
-#else
             SourceTM.getTargetTriple(),
-#endif
             SourceTM.getTargetCPU(),
             SourceTM.getTargetFeatureString(),
             SourceTM.Options,
@@ -1696,11 +1636,7 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
 
         auto PMTM = std::unique_ptr<TargetMachine>(
             SourceTM.getTarget().createTargetMachine(
-#if JL_LLVM_VERSION < 210000
-                SourceTM.getTargetTriple().str(),
-#else
                 SourceTM.getTargetTriple(),
-#endif
                 SourceTM.getTargetCPU(),
                 SourceTM.getTargetFeatureString(),
                 SourceTM.Options,
@@ -2298,15 +2234,14 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         // On PPC the small model is limited to 16bit offsets. For very large images the small code model
         CMModel = CodeModel::Medium; //  isn't good enough on x86 so use Medium, it has no cost because only the image goes in .ldata
     }
+    std::string Features = jl_ExecutionEngine->getTargetFeatureString().str();
+    if (TheTriple.isRISCV())
+        Features += ",+relax"; // provide the optimization for functions which themselves don't have a target string
     std::unique_ptr<TargetMachine> SourceTM(
         jl_ExecutionEngine->getTarget().createTargetMachine(
-#if JL_LLVM_VERSION < 210000
-            TheTriple.getTriple(),
-#else
             TheTriple,
-#endif
             jl_ExecutionEngine->getTargetCPU(),
-            jl_ExecutionEngine->getTargetFeatureString(),
+            Features,
             jl_ExecutionEngine->getTargetOptions(),
             RelocModel,
             CMModel,
@@ -2329,11 +2264,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         LLVMContext Context;
         Context.setDiscardValueNames(true);
         Module sysimgM("sysimg", Context);
-#if JL_LLVM_VERSION < 210000
-        sysimgM.setTargetTriple(TheTriple.str());
-#else
         sysimgM.setTargetTriple(TheTriple);
-#endif
         sysimgM.setDataLayout(DL);
         sysimgM.setStackProtectorGuard(StackProtectorGuard);
         sysimgM.setOverrideStackAlignment(OverrideStackAlignment);
@@ -2345,12 +2276,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
                                               GlobalVariable::ExternalLinkage,
                                               data, "jl_system_image_data");
             sysdata->setAlignment(Align(jl_page_size));
-#if JL_LLVM_VERSION >= 180000
             sysdata->setCodeModel(CodeModel::Large);
-#else
-            if (TheTriple.isX86() && TheTriple.isArch64Bit() && TheTriple.isOSLinux())
-                sysdata->setSection(".ldata");
-#endif
             addComdat(sysdata, TheTriple);
             Constant *len = ConstantInt::get(sysimgM.getDataLayout().getIntPtrType(Context), sysimg_data.size());
             addComdat(new GlobalVariable(sysimgM, len->getType(), true,
@@ -2502,11 +2428,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         LLVMContext Context;
         Context.setDiscardValueNames(true);
         Module metadataM("metadata", Context);
-#if JL_LLVM_VERSION < 210000
-        metadataM.setTargetTriple(TheTriple.str());
-#else
         metadataM.setTargetTriple(TheTriple);
-#endif
         metadataM.setDataLayout(DL);
         metadataM.setStackProtectorGuard(StackProtectorGuard);
         metadataM.setOverrideStackAlignment(OverrideStackAlignment);
@@ -2631,11 +2553,6 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         JL_TIMING(NATIVE_AOT, NATIVE_Write);
 
         object::Archive::Kind Kind = getDefaultForHost(TheTriple);
-#if JL_LLVM_VERSION >= 180000
-#define WritingMode SymtabWritingMode::NormalSymtab
-#else
-#define WritingMode true
-#endif
 #define WRITE_ARCHIVE(fname, field, prefix, suffix) \
     if (fname) {\
         SmallVector<NewArchiveMember, 0> archive; \
@@ -2652,7 +2569,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         for (size_t i = 0; i < filenames.size(); i++) { \
             archive.push_back(NewArchiveMember(MemoryBufferRef(buffers[i], filenames[i]))); \
         } \
-        handleAllErrors(writeArchive(fname, archive, WritingMode, Kind, true, false), reportWriterError); \
+        handleAllErrors(writeArchive(fname, archive, SymtabWritingMode::NormalSymtab, Kind, true, false), reportWriterError); \
     }
 
         WRITE_ARCHIVE(unopt_bc_fname, unopt, "_unopt", ".bc");

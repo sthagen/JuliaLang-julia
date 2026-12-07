@@ -513,6 +513,9 @@ variables defined inside modules.
 
 In general, `a.b` calls `getproperty(a, :b)` (see [`getproperty`](@ref Base.getproperty)).
 
+The dot also denotes [broadcasting](@ref man-vectorized). For example, `f.(xs)`
+broadcasts `f` over `xs`, and `xs .+ ys` broadcasts `+` over `xs` and `ys`.
+
 # Examples
 ```jldoctest
 julia> z = 1 + 2im; z.im
@@ -702,11 +705,13 @@ A multi-line comment begins with `#=` and ends with `=#`, and may be nested.
 kw"#=", kw"=#"
 
 """
-    ;
+    `
 
-Semicolons are used as statement separators and mark the beginning of keyword arguments in function declarations or calls.
+Surround a command with backticks, as in ``` `echo hello` ```, to construct a
+[`Cmd`](@ref) object. Pass the object to [`run`](@ref) to execute the command.
+See [Running External Programs](@ref Running-External-Programs).
 """
-kw";"
+kw"`"
 
 """
     Expr(head::Symbol, args...)
@@ -962,11 +967,17 @@ kw"?", kw"?:"
     for
 
 `for` loops repeatedly evaluate a block of statements while
-iterating over a sequence of values.
+iterating over a sequence of values. The sequence can be any iterable object, such as a
+range (`1:3`, or `1:2:9` with a step of 2), an array, a tuple, a string, or a
+[user-defined iterator](@ref man-interface-iteration).
+`for i = x`, `for i in x` and `for i ∈ x` are equivalent.
 
 The iteration variable is always a new variable, even if a variable of the same name
 exists in the enclosing scope.
 Use [`outer`](@ref) to reuse an existing local variable for iteration.
+
+Multiple nested loops can be combined into a single `for` by separating the iteration
+specifications with commas. A `break` inside such a loop exits all of the nested loops.
 
 # Examples
 ```jldoctest
@@ -976,6 +987,21 @@ julia> for i in [1, 4, 0]
 1
 4
 0
+
+julia> for i = 1:2:5
+           println(i)
+       end
+1
+3
+5
+
+julia> for i = 1:2, j = 3:4
+           println((i, j))
+       end
+(1, 3)
+(1, 4)
+(2, 3)
+(2, 4)
 ```
 """
 kw"for"
@@ -1279,6 +1305,9 @@ map(1:10, 11:20) do x, y
     x + y
 end
 ```
+
+Since the `do` block is an anonymous function, `return` inside it returns from that
+function, not from the enclosing one.
 """
 kw"do"
 
@@ -1677,6 +1706,9 @@ Variables can also have lower bounds:
 Vector{T} where T>:Int
 Vector{T} where Int<:T<:Real
 ```
+When only one bound is given, the variable being introduced must be on the left-hand side:
+`where Int<:T` does not introduce `T`, but a new variable named `Int` with upper bound `T`.
+
 There is also a concise syntax for nested `where` expressions. For example, this:
 
 ```julia
@@ -1765,7 +1797,8 @@ Core.TypeofBottom
 
 `Core.Type` is an abstract type which has all type objects as its instances.
 The only instance of the singleton type `Core.Type{T}` is the object
-`T`.
+`T`. This holds only when `T` is a type: if `T` is some other valid type parameter
+(e.g. a module), `Core.Type{T}` has no instances.
 
 # Examples
 ```jldoctest
@@ -2173,12 +2206,13 @@ true
 applicable
 
 """
-    invoke(f, argtypes::Type, args...; kwargs...)
+    invoke(f, argtypes::Type{<:Tuple}, args...; kwargs...)
     invoke(f, argtypes::Method, args...; kwargs...)
     invoke(f, argtypes::CodeInstance, args...; kwargs...)
 
 Invoke a method for the given generic function `f` matching the specified types `argtypes` on the
-specified arguments `args` and passing the keyword arguments `kwargs`. The arguments `args` must
+specified arguments `args` and passing the keyword arguments `kwargs`. The argument types are
+given as a tuple type, e.g. `Tuple{Real}` for a single argument. The arguments `args` must
 conform with the specified types in `argtypes`, i.e. conversion is not automatically performed.
 This method allows invoking a method other than the most specific matching method, which is useful
 when the behavior of a more general definition is explicitly needed (often as part of the
@@ -2321,7 +2355,7 @@ Abstract supertype for all integers (e.g. [`Signed`](@ref), [`Unsigned`](@ref), 
 See also [`isinteger`](@ref), [`trunc`](@ref), [`div`](@ref).
 
 # Examples
-```
+```jldoctest
 julia> 42 isa Integer
 true
 
@@ -2350,7 +2384,7 @@ Built-in unsigned integers are printed in hexadecimal, with prefix `0x`,
 and can be entered in the same way.
 
 # Examples
-```
+```jldoctest
 julia> typemax(UInt8)
 0xff
 
@@ -3435,7 +3469,8 @@ julia> -(2, 4.5)
 -(x, y)
 
 """
-    -%(x::Integer, y::Integer...)
+    -%(x::Integer)
+    -%(x::Integer, y::Integer)
 
 Subtraction operator with semantic wrapping. In the default Julia environment, this
 is equivalent to the regular subtraction operator `-`. However, some users may choose to overwrite
@@ -3449,7 +3484,7 @@ any opt-in overflow checking.
 julia> 2 -% 3
 -1
 
-julia> -(typemin(Int))
+julia> -%(typemin(Int))
 -9223372036854775808
 ```
 """
@@ -3494,7 +3529,7 @@ julia> x = [1, 2]; x'x  # adjoint vector * vector
 (*)(x, y...)
 
 """
-    *%(x::Integer, y::Integer, z::Integer...)
+    *%(x::Integer, y::Integer...)
 
 Multiplication operator with semantic wrapping. In the default Julia environment, this
 is equivalent to the regular multiplication operator `*`. However, some users may choose to overwrite
@@ -3508,14 +3543,14 @@ any opt-in overflow checking.
 julia> 2 *% 7 *% 8
 112
 
-julia> *(2, 7, 8)
+julia> *%(2, 7, 8)
 112
 
 julia> 0xff *% 0xff
 0x01
 ```
 """
-(*%)(x, y, z...)
+(*%)(x, y...)
 
 """
     /(x, y)

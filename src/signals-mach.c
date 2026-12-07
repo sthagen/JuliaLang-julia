@@ -187,34 +187,11 @@ static kern_return_t profiler_segv_handler(
     mach_msg_type_number_t *new_stateCnt);
 #endif
 
-// Create a fake function that describes the register manipulations in jl_noreturn_call_in_state
+// A fake function that describes the register manipulations in jl_noreturn_call_in_state
 // The callee-saved registers still may get smashed (by the cdecl fptr), since we didn't explicitly copy all of the
 // state to the stack (to build a real sigreturn frame).
-__attribute__((naked, used)) void jl_fake_signal_return(void)
-{
-#if defined(_CPU_X86_64_)
-__asm__(
-    "  .cfi_signal_frame\n"
-    "  .cfi_def_cfa %rsp, 0\n" // CFA here uses %rsp directly
-    "  .cfi_offset %rip, 0\n" // previous value of %rip at CFA
-    "  .cfi_offset %rsp, 8\n" // previous value of %rsp at CFA
-    "  ud2\n"
-    "  ud2\n"
-);
-#elif defined(_CPU_AARCH64_)
-__asm__(
-    "  .cfi_signal_frame\n"
-    "  .cfi_def_cfa sp, 0\n" // use sp as fp here
-    // This is not quite valid, since the AArch64 DWARF spec lacks the ability to define how to restore the LR register correctly,
-    // so normally libunwind implementations on linux detect this function specially and hack around the invalid info:
-    // https://github.com/llvm/llvm-project/commit/c82deed6764cbc63966374baf9721331901ca958
-    "  .cfi_offset lr, 0\n"
-    "  .cfi_offset sp, 8\n"
-    "  brk #1\n"
-    "  brk #1\n"
-);
-#endif
-}
+// Defined in arch/<arch>/macos_call_frame_unwind.S
+extern void jl_fake_signal_return(void);
 
 // Optimized version of `jl_call_in_state` that avoids saving most CPU registers.
 static void jl_noreturn_call_in_state(host_thread_state_t *state, void (*fptr)(void), uintptr_t arg0, uintptr_t arg1) JL_NOTSAFEPOINT
@@ -237,6 +214,8 @@ static void jl_noreturn_call_in_state(host_thread_state_t *state, void (*fptr)(v
     *(uintptr_t*)sp = (uintptr_t)&jl_fake_signal_return + 1;
     state->__rsp = sp; // set stack pointer
     state->__rip = (uint64_t)fptr; // "call" the function
+    // the interrupted code may have set the direction flag, which C code expects clear
+    state->__rflags &= ~0x400;
     state->__rdi = arg0;
     state->__rsi = arg1;
 #elif defined(_CPU_AARCH64_)
@@ -328,26 +307,8 @@ static void mach_safepoint_trampoline(jl_ptls_t ptls) JL_CANSAFEPOINT
     // and nothing arms the sigint page anymore.)
 }
 
-#if defined(_CPU_AARCH64_)
-__attribute__((naked, used)) static void jl_mach_restore_trigger(void)
-{
-    __asm__(
-        "  adrp x16, _jl_mach_restore_page@PAGE\n"
-        "  ldr x16, [x16, _jl_mach_restore_page@PAGEOFF]\n"
-        "  ldr x17, [x16]\n"  // EXC_BAD_ACCESS here
-        "  brk #1\n"          // should never reach here
-    );
-}
-#elif defined(_CPU_X86_64_)
-__attribute__((naked, used)) static void jl_mach_restore_trigger(void)
-{
-    __asm__(
-        "  movq _jl_mach_restore_page(%rip), %r11\n"
-        "  movq (%r11), %r11\n"  // EXC_BAD_ACCESS here
-        "  ud2\n"                // should never reach here
-    );
-}
-#endif
+// Defined in arch/<arch>/macos_restore_trigger.S
+extern void jl_mach_restore_trigger(void);
 
 // Set up state to call fptr(arg0) on the target thread.
 static void jl_call_in_state(host_thread_state_t *state, void (*fptr)(void),
@@ -367,9 +328,12 @@ static void jl_call_in_state(host_thread_state_t *state, void (*fptr)(void),
     memcpy((void*)(sp + sizeof(host_thread_state_t)), float_state, float_size);
     // Push the return address for the restore trigger
     sp -= sizeof(void*);
-    *(uintptr_t*)sp = (uintptr_t)&jl_mach_restore_trigger;
+    // past its first instruction, so that unwinders find its unwind info
+    *(uintptr_t*)sp = (uintptr_t)&jl_mach_restore_trigger + 1;
     state->__rsp = sp;
     state->__rip = (uint64_t)fptr;
+    // the interrupted code may have set the direction flag, which C code expects clear
+    state->__rflags &= ~0x400;
     state->__rdi = arg0;
 #elif defined(_CPU_AARCH64_)
     uintptr_t sp = state->__sp;
@@ -380,7 +344,8 @@ static void jl_call_in_state(host_thread_state_t *state, void (*fptr)(void),
     memcpy((void*)(sp + sizeof(host_thread_state_t)), float_state, float_size);
     state->__sp = sp;
     state->__pc = (uint64_t)fptr;
-    state->__lr = (uintptr_t)&jl_mach_restore_trigger;
+    // past its first instruction, so that unwinders find its unwind info
+    state->__lr = (uintptr_t)&jl_mach_restore_trigger + 4;
     state->__x[0] = arg0;
 #else
 #error "julia: call-in-state not supported on this platform"
@@ -446,6 +411,11 @@ kern_return_t catch_mach_exception_raise_state_identity(
     for (int16_t tid = 0; tid < nthreads; tid++) {
         jl_ptls_t _ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[tid];
         if (_ptls2 == NULL)
+            continue;
+        // Skip exited threads, whose pthread id may have been reused.
+        // No profile lock is needed: the faulting thread is already stopped,
+        // so an id reused during this scan cannot belong to it.
+        if (jl_atomic_load_relaxed(&_ptls2->current_task) == NULL)
             continue;
         if (pthread_mach_thread_np(_ptls2->system_id) == thread) {
             ptls2 = _ptls2;
@@ -823,9 +793,18 @@ void jl_send_abandon_signal(int16_t tid) JL_NOTSAFEPOINT
 
 static void jl_exit_thread0_cb(int signo) JL_CANSAFEPOINT
 {
+    jl_gc_enable_from_nonmutator(1);
     jl_fprint_critical_error(ios_safe_stderr, signo, 0, NULL, jl_current_task);
     jl_atexit_hook(128);
     jl_raise(signo);
+}
+
+void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT
+{
+    // clear the request before the exit hooks can reenter the scheduler
+    int signo = jl_atomic_exchange(&jl_exit_thread0_pending, 0);
+    if (signo)
+        jl_exit_thread0_cb(signo);
 }
 
 static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
@@ -839,12 +818,17 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
         jl_raise(signo);
     }
 
+    ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
+    memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
+
+    if (jl_atomic_load_relaxed(&ptls2->sleep_parked)) {
+        jl_exit_thread0_wake(ptls2, signo);
+        return;
+    }
+
     // This aborts `sleep` and other syscalls.
     kern_return_t ret = thread_abort(thread);
     HANDLE_MACH_ERROR("thread_abort", ret);
-
-    ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
-    memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
 
     jl_noreturn_call_in_state(&state, (void (*)(void))&jl_exit_thread0_cb, signo, 0);
     unsigned int count = MACH_THREAD_STATE_COUNT;

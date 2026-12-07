@@ -2,6 +2,7 @@
 
 ; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(LateLowerGCFrame)' -S %s | FileCheck %s
 ; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(LateLowerGCFrame,FinalLowerGC),verify' -S %s | FileCheck %s --check-prefix=FINAL
+; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(LateLowerGCFrame,FinalLowerGC,dse),verify' -S %s | FileCheck %s --check-prefix=FINAL-DSE
 
 @tag = external addrspace(10) global {}, align 16
 
@@ -53,11 +54,42 @@ top:
 ; CHECK-NEXT: [[ptls_field:%.*]] = getelementptr inbounds i8, ptr %current_task,
 ; CHECK-NEXT: [[ptls_load:%.*]] = load ptr, ptr [[ptls_field]], align 8, !tbaa !0
 ; CHECK-NEXT: %v = call noalias nonnull ptr addrspace(10) @julia.gc_alloc_bytes(ptr [[ptls_load]], [[SIZE_T:i.[0-9]+]] 8, i64 {{.*}} @tag {{.*}})
-; CHECK-NEXT: [[V_HEADROOM:%.*]] = getelementptr inbounds ptr addrspace(10), ptr addrspace(10) %v, i64 -1
-; CHECK-NEXT: store atomic ptr addrspace(10) @tag, ptr addrspace(10) [[V_HEADROOM]] unordered, align 8, !tbaa !4
     %v = call noalias {} addrspace(10)* @julia.gc_alloc_obj({}** %current_task, i64 8, {} addrspace(10)* @tag)
 ; CHECK-NEXT: ret ptr addrspace(10) %v
     ret {} addrspace(10)* %v
+}
+
+; This is the allocation-use shape from the original failure: a fresh Core.Const
+; used only by a phi and an identity comparison. Those are non-capturing uses, so
+; DSE can discard stores into the fresh object even though the allocation remains.
+; The tag must therefore reach the allocator as an argument, not through a store.
+define i1 @gc_alloc_phi_cmp(i1 %cond, {} addrspace(10)* %other) {
+top:
+    %pgcstack = call {}*** @julia.get_pgcstack()
+    %0 = bitcast {}*** %pgcstack to {}**
+    %current_task = getelementptr inbounds {}*, {}** %0, i64 -12
+    br i1 %cond, label %alloc, label %noalloc
+
+alloc:
+; FINAL-DSE-LABEL: @gc_alloc_phi_cmp(
+; FINAL-DSE: alloc:
+; FINAL-DSE: [[V:%.*]] = call noalias nonnull {{.*}} @ijl_gc_small_alloc(ptr {{.*}}, i32 {{[0-9]+}}, i32 16, i64 {{.*}} @tag {{.*}})
+; FINAL-DSE-NOT: store atomic
+; FINAL-DSE: br label %merge
+    %v = call noalias {} addrspace(10)* @julia.gc_alloc_obj({}** %current_task, i64 8, {} addrspace(10)* @tag)
+    br label %merge
+
+noalloc:
+    br label %merge
+
+merge:
+; FINAL-DSE: merge:
+; FINAL-DSE-NEXT: [[VALUE:%.*]] = phi ptr addrspace(10) [ [[V]], %alloc ], [ %other, %noalloc ]
+; FINAL-DSE-NEXT: [[CMP:%.*]] = icmp eq ptr addrspace(10) [[VALUE]], @tag
+; FINAL-DSE-NEXT: ret i1 [[CMP]]
+    %value = phi {} addrspace(10)* [ %v, %alloc ], [ %other, %noalloc ]
+    %cmp = icmp eq {} addrspace(10)* %value, @tag
+    ret i1 %cmp
 }
 
 ; Confirm that loadedval instruction does not contain invariant.load metadata
@@ -76,16 +108,14 @@ top:
 ; CHECK-NEXT: [[ptls_field:%.*]] = getelementptr inbounds i8, ptr %current_task,
 ; CHECK-NEXT: [[ptls_load:%.*]] = load ptr, ptr [[ptls_field]], align 8, !tbaa !0
 ; CHECK-NEXT: %v = call noalias nonnull ptr addrspace(10) @julia.gc_alloc_bytes(ptr [[ptls_load]], [[SIZE_T:i.[0-9]+]] 8, i64 {{.*}} @tag {{.*}})
-; CHECK-NEXT: [[V_HEADROOM:%.*]] = getelementptr inbounds ptr addrspace(10), ptr addrspace(10) %v, i64 -1
-; CHECK-NEXT: store atomic ptr addrspace(10) @tag, ptr addrspace(10) [[V_HEADROOM]] unordered, align 8, !tbaa !4
     %v = call noalias {} addrspace(10)* @julia.gc_alloc_obj({}** %current_task, i64 8, {} addrspace(10)* @tag)
 ; CHECK-NEXT: %v64 = bitcast ptr addrspace(10) %v to ptr addrspace(10)
     %v64 = bitcast {} addrspace(10)* %v to i64 addrspace(10)*
-; CHECK-NEXT: %loadedval = load i64, ptr addrspace(10) %v64, align 8, !range !7
+; CHECK-NEXT: %loadedval = load i64, ptr addrspace(10) %v64, align 8, !range !4
     %loadedval = load i64, i64 addrspace(10)* %v64, align 8, !range !0, !invariant.load !1
-; CHECK-NEXT: store i64 %loadedval, ptr addrspace(10) %v64, align 8, !noalias !8
+; CHECK-NEXT: store i64 %loadedval, ptr addrspace(10) %v64, align 8, !noalias !5
     store i64 %loadedval, i64 addrspace(10)* %v64, align 8, !noalias !2
-; CHECK-NEXT: %lv2 = load i64, ptr addrspace(10) %v64, align 8, !tbaa !11, !range !7
+; CHECK-NEXT: %lv2 = load i64, ptr addrspace(10) %v64, align 8, !tbaa !8, !range !4
     %lv2 = load i64, i64 addrspace(10)* %v64, align 8, !range !0, !tbaa !4
 ; CHECK-NEXT: ret void
     ret void
@@ -208,7 +238,7 @@ define swiftcc ptr addrspace(10) @insert_element(ptr swiftself "gcstack" %0) {
 ; CHECK: call void @julia.push_gc_frame(ptr %gcframe, i32 10)
   call void null(ptr sret([2 x [5 x ptr addrspace(10)]]) "julia.return_roots"="10" %2, ptr null, ptr addrspace(11) null, ptr null)
   %4 = insertelement <4 x ptr> zeroinitializer, ptr %2, i32 0
-; CHECK: [[gc_slot_addr_:%.*]] = insertelement <4 x ptr> zeroinitializer, ptr [[gc_slot_addr_:%.*]], i32 0
+; CHECK: [[gc_slot_addr_:%.*]] = insertelement <4 x ptr> {{zeroinitializer|splat \(ptr null\)}}, ptr [[gc_slot_addr_:%.*]], i32 0
 ; CHECK: call void @julia.pop_gc_frame(ptr %gcframe)
   ret ptr addrspace(10) null
 }
@@ -221,7 +251,7 @@ define void @overaligned_gc_alloca(<8 x ptr addrspace(10)> %values) {
 ; CHECK: %roots = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 6)
 ; FINAL-LABEL: @overaligned_gc_alloca
 ; FINAL: %gcframe = alloca ptr addrspace(10), i32 17, align 64
-; FINAL: %roots = getelementptr inbounds ptr addrspace(10), ptr %gcframe, i32 8
+; FINAL: %roots = getelementptr inbounds nuw i8, ptr %gcframe, i64 64
   %pgcstack = call {}*** @julia.get_pgcstack()
   %roots = alloca <8 x ptr addrspace(10)>, align 64
 ; CHECK: store <8 x ptr addrspace(10)> %values, ptr %roots, align 64
@@ -244,7 +274,7 @@ define void @overaligned_gc_call(<8 x ptr addrspace(10)> %values) {
 ; CHECK: call void @aligned_root_array(ptr align 64 %roots)
 ; FINAL-LABEL: @overaligned_gc_call
 ; FINAL: %gcframe = alloca ptr addrspace(10), i32 16, align 64
-; FINAL: %roots = getelementptr inbounds ptr addrspace(10), ptr %gcframe, i32 8
+; FINAL: %roots = getelementptr inbounds nuw i8, ptr %gcframe, i64 64
 ; FINAL: call void @aligned_root_array(ptr align 64 %roots)
   %pgcstack = call {}*** @julia.get_pgcstack()
   %roots = alloca <8 x ptr addrspace(10)>, align 64
@@ -267,8 +297,8 @@ define void @overaligned_gc_padding(<4 x ptr addrspace(10)> %values) {
 ; CHECK-DAG: call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 14)
 ; FINAL-LABEL: @overaligned_gc_padding
 ; FINAL: %gcframe = alloca ptr addrspace(10), i32 20, align 64
-; FINAL-DAG: getelementptr inbounds ptr addrspace(10), ptr %gcframe, i32 8
-; FINAL-DAG: getelementptr inbounds ptr addrspace(10), ptr %gcframe, i32 16
+; FINAL-DAG: getelementptr inbounds nuw i8, ptr %gcframe, i64 64
+; FINAL-DAG: getelementptr inbounds nuw i8, ptr %gcframe, i64 128
 ; FINAL: store <4 x ptr addrspace(10)> %values, ptr %a, align 64
 ; FINAL: store <4 x ptr addrspace(10)> %values, ptr %b, align 64
   %pgcstack = call {}*** @julia.get_pgcstack()
@@ -372,9 +402,157 @@ top:
   ret {} addrspace(10)* %v
 }
 
+; A vector of untracked pointers can be addrspacecast to tracked:
+; the loop vectorizer can form this from the scalar case.
+define void @vector_literal_cast(ptr %p, ptr %q, i64 %x) {
+top:
+; CHECK-LABEL: @vector_literal_cast
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 3)
+  %pgcstack = call {}*** @julia.get_pgcstack()
+  %a = load ptr, ptr %p
+  %b = load ptr, ptr %q
+  %va = insertelement <2 x ptr> poison, ptr %a, i64 0
+  %vb = insertelement <2 x ptr> %va, ptr %b, i64 1
+; CHECK: %v = addrspacecast <2 x ptr> %vb to <2 x ptr addrspace(10)>
+  %v = addrspacecast <2 x ptr> %vb to <2 x ptr addrspace(10)>
+; CHECK: extractelement <2 x ptr addrspace(10)> %v, i32 0
+; CHECK-NEXT: store ptr addrspace(10)
+; CHECK: extractelement <2 x ptr addrspace(10)> %v, i32 1
+; CHECK-NEXT: store ptr addrspace(10)
+  %boxed = call {} addrspace(10)* @jl_box_int64(i64 signext %x)
+; CHECK: call void @jl_safepoint()
+  call void @jl_safepoint()
+  %e0 = extractelement <2 x ptr addrspace(10)> %v, i32 0
+  %e1 = extractelement <2 x ptr addrspace(10)> %v, i32 1
+  call void @boxed_simple({} addrspace(10)* %e0, {} addrspace(10)* %e1)
+  call void @boxed_simple({} addrspace(10)* %boxed, {} addrspace(10)* %e1)
+  ret void
+}
+
+define void @coalesce_dead_slot_runs(i64 %a, i1 %cond) {
+top:
+; CHECK-LABEL: @coalesce_dead_slot_runs
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 6)
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %v0 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v1 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v2 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v3 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v4 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  %v5 = call ptr addrspace(10) @jl_box_int64(i64 %a)
+  call void @jl_safepoint()
+  br i1 %cond, label %use_all, label %keep_one
+
+use_all:
+  call void @boxed_simple(ptr addrspace(10) %v0, ptr addrspace(10) %v1)
+  call void @boxed_simple(ptr addrspace(10) %v2, ptr addrspace(10) %v3)
+  call void @boxed_simple(ptr addrspace(10) %v4, ptr addrspace(10) %v5)
+  ret void
+
+keep_one:
+; CHECK: keep_one:
+; CHECK-NEXT: [[RUN_SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: call void @llvm.memset.p0.i{{32|64}}(ptr align {{4|8}} [[RUN_SLOT]], i8 0, i{{32|64}} {{16|32}}, i1 false)
+; CHECK-NEXT: [[SINGLE_SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 5)
+; CHECK-NEXT: store ptr addrspace(10) null, ptr [[SINGLE_SLOT]]
+; CHECK-NEXT: call void @jl_safepoint()
+  call void @jl_safepoint()
+  call void @boxed_simple(ptr addrspace(10) %v4, ptr addrspace(10) %v4)
+  ret void
+}
+
+define void @recompute_alloca_per_use_block(i1 %c1, i1 %c2, ptr addrspace(10) %val) {
+top:
+; CHECK-LABEL: @recompute_alloca_per_use_block
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 2)
+; CHECK-NOT: @julia.get_gc_frame_slot
+; FINAL-LABEL: @recompute_alloca_per_use_block
+; FINAL: %gcframe = alloca ptr addrspace(10), i32 4, align 16
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %local = alloca ptr addrspace(10), align 8
+; CHECK: br i1 %c1, label %dom, label %exit
+; FINAL: br i1 %c1, label %dom, label %exit
+  br i1 %c1, label %dom, label %exit
+
+dom:
+; CHECK: dom:
+; CHECK-NEXT: br i1 %c2, label %left, label %right
+; FINAL: dom:
+; FINAL-NEXT: br i1 %c2, label %left, label %right
+  br i1 %c2, label %left, label %right
+
+left:
+; CHECK: left:
+; CHECK-NEXT: [[LOCAL_L:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: store ptr addrspace(10) %val, ptr [[LOCAL_L]], align 8
+; FINAL: left:
+; FINAL-NEXT: [[FINAL_L:%.*]] = getelementptr inbounds nuw i8, ptr %gcframe, i64 16
+; FINAL-NEXT: store ptr addrspace(10) %val, ptr [[FINAL_L]], align 8
+  store ptr addrspace(10) %val, ptr %local, align 8
+  call void @jl_safepoint()
+  %lval = load ptr addrspace(10), ptr %local, align 8
+  call void @boxed_simple(ptr addrspace(10) %lval, ptr addrspace(10) %lval)
+  br label %exit
+
+right:
+; CHECK: right:
+; CHECK-NEXT: [[LOCAL_R:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: store ptr addrspace(10) %val, ptr [[LOCAL_R]], align 8
+; FINAL: right:
+; FINAL-NEXT: [[FINAL_R:%.*]] = getelementptr inbounds nuw i8, ptr %gcframe, i64 16
+; FINAL-NEXT: store ptr addrspace(10) %val, ptr [[FINAL_R]], align 8
+  store ptr addrspace(10) %val, ptr %local, align 8
+  call void @jl_safepoint()
+  %rval = load ptr addrspace(10), ptr %local, align 8
+  call void @boxed_simple(ptr addrspace(10) %rval, ptr addrspace(10) %rval)
+  br label %exit
+
+exit:
+; CHECK: exit:
+; CHECK-NEXT: call void @julia.pop_gc_frame(ptr %gcframe)
+  ret void
+}
+
+define void @tracked_store_slot_placement(i1 %cond, ptr addrspace(10) %val) {
+top:
+; CHECK-LABEL: @tracked_store_slot_placement
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 1)
+; CHECK-NOT: @julia.get_gc_frame_slot
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %buf = alloca [2 x i64], align 8
+; CHECK: br i1 %cond, label %store_bb, label %exit
+  br i1 %cond, label %store_bb, label %exit
+
+store_bb:
+; CHECK: store_bb:
+; CHECK-NEXT: [[TS_SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: store ptr addrspace(10) %val, ptr [[TS_SLOT]]
+; CHECK-NEXT: store ptr addrspace(10) %val, ptr %buf, align 8
+  store ptr addrspace(10) %val, ptr %buf, align 8
+  call void @jl_safepoint()
+  br label %exit
+
+exit:
+; CHECK: exit:
+; CHECK-NEXT: call void @julia.pop_gc_frame(ptr %gcframe)
+  ret void
+}
+
 attributes #10 = { nounwind willreturn memory(argmem: read) "julia.safepoint" }
 attributes #11 = { nounwind willreturn memory(read) "julia.safepoint" }
 attributes #12 = { nounwind willreturn memory(argmem: read) }
+
+; The allocators return pointers that start after the hidden header, which
+; generated code reads through them, so they must not carry allocsize. The
+; physical allocator sizes also include that header.
+; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_small_alloc(ptr, i32, i32, i64) #[[ALLOC_ATTRS:[0-9]+]]
+; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_big_alloc(ptr, i64, i64) #[[ALLOC_ATTRS]]
+; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_alloc_typed(ptr, i64, i64) #[[ALLOC_ATTRS]]
+; FINAL: declare noalias nonnull ptr addrspace(10) @ijl_gc_alloc_typed_reset_safe(ptr, i64, i64) #[[RESET_SAFE_ALLOC_ATTRS:[0-9]+]]
+; FINAL: declare noalias nonnull ptr addrspace(10) @julia.gc_alloc_bytes(ptr, i64, i64) #[[ALLOC_ATTRS]]
+; FINAL: attributes #[[ALLOC_ATTRS]] = { nounwind willreturn allockind("alloc") memory(argmem: read, inaccessiblemem: readwrite) }
+; FINAL: attributes #[[RESET_SAFE_ALLOC_ATTRS]] = { nounwind willreturn allockind("alloc") }
+
 ; CHECK: attributes [[ATTRS_STRIPPED]] = { nounwind willreturn "julia.safepoint" }
 
 !0 = !{i64 0, i64 23}
@@ -391,13 +569,11 @@ attributes #12 = { nounwind willreturn memory(argmem: read) }
 ; CHECK-NEXT: !1 = !{!"jtbaa_gcframe", !2, i64 0}
 ; CHECK-NEXT: !2 = !{!"jtbaa", !3, i64 0}
 ; CHECK-NEXT: !3 = !{!"jtbaa"}
-; CHECK-NEXT: !4 = !{!5, !5, i64 0}
-; CHECK-NEXT: !5 = !{!"jtbaa_tag", !6, i64 0}
-; CHECK-NEXT: !6 = !{!"jtbaa_data", !2, i64 0}
-; CHECK-NEXT: !7 = !{i64 0, i64 23}
-; CHECK-NEXT: !8 = !{!9}
-; CHECK-NEXT: !9 = distinct !{!9, !10}
+; CHECK-NEXT: !4 = !{i64 0, i64 23}
+; CHECK-NEXT: !5 = !{!6}
+; CHECK-NEXT: !6 = distinct !{!6, !7}
+; CHECK-NEXT: !7 = distinct !{!7}
+; CHECK-NEXT: !8 = !{!9, !9, i64 0}
+; CHECK-NEXT: !9 = !{!"jtbaa_const", !3}
 ; CHECK-NEXT: !10 = distinct !{!10}
-; CHECK-NEXT: !11 = !{!12, !12, i64 0}
-; CHECK-NEXT: !12 = !{!"jtbaa_const", !3}
 

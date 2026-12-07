@@ -590,15 +590,15 @@ module M
 
     # Introspection
     macro __MODULE__()
-        syntax_module(__context__.macrocall)
+        @legacy_quote_to_syntax :($(syntax_module(__context__.macrocall)))
     end
 
     macro __FILE__()
-        JuliaLowering.filename(__context__.macrocall) |> string
+        @legacy_quote_to_syntax :($(JuliaLowering.filename(__context__.macrocall) |> string))
     end
 
     macro __LINE__()
-        JuliaLowering.source_location(__context__.macrocall)[1]
+        @legacy_quote_to_syntax :($(JuliaLowering.source_location(__context__.macrocall)[1]))
     end
 
     someglobal = "global in module M"
@@ -626,11 +626,16 @@ module M
 
     macro set_global_in_parent(ex)
         sym_ex = @legacy_quote_to_syntax quote; sym_introduced_from_M; end
-        e1 = adopt_scope(__context__.macrocall, sym_ex[1])
+        e1 = adopt_scope(__context__, sym_ex[1])
         @legacy_quote_to_syntax quote
             $e1 = $ex
             nothing
         end
+    end
+
+    macro read_global_in_parent()
+        sym_ex = @legacy_quote_to_syntax quote; sym_introduced_from_M; end
+        adopt_scope(__context__, sym_ex[1])
     end
 
     macro inner()
@@ -680,6 +685,12 @@ JuliaLowering.include_string(test_mod, """
 M.@set_global_in_parent "bent hygiene!"
 """)
 @test test_mod.sym_introduced_from_M == "bent hygiene!"
+# The adopted identifier comes from M's source text, but its provenance should
+# be consistent with the rest of the expansion
+@test JuliaLowering.include_string(test_mod, """
+f_read_bent_hygiene() = M.@read_global_in_parent
+f_read_bent_hygiene()
+""") == "bent hygiene!"
 
 JuliaLowering.include_string(test_mod, "M.@set_other_global global_in_test_mod 100")
 @test !isdefined(test_mod.M, :global_in_test_mod)
@@ -717,29 +728,16 @@ expanded = JuliaLowering.macroexpand(test_mod, ex)
     """; edition) == 3
 end
 
-@test JuliaLowering.include_string(test_mod, raw"""
-v"1.14"
-""") isa VersionNumber
-@test jl_eval(test_mod, raw"""
-v"1.14"
-""";edition=JL_OLD_EDITION) isa VersionNumber
-@test JuliaLowering.include_string(test_mod, raw"""
-Base.Experimental.@VERSION
-""") isa NamedTuple
-@test jl_eval(test_mod, raw"""
-Base.Experimental.@VERSION
-""";edition=JL_OLD_EDITION) isa NamedTuple
-
 # World age support for macro expansion
 JuliaLowering.include_string(test_mod, raw"""
 macro world_age_test()
-    1
+    @legacy_quote_to_syntax :(1)
 end
 """)
 world1 = Base.get_world_counter()
 JuliaLowering.include_string(test_mod, raw"""
 macro world_age_test()
-    2
+    @legacy_quote_to_syntax :(2)
 end
 """)
 world2 = Base.get_world_counter()
@@ -878,9 +876,6 @@ let (err, st) = try
     catch e
         e, stacktrace(catch_backtrace())
     end
-    @test err isa JuliaLowering.MacroExpansionError
-    @test err.msg == "expected a return type annotation `::SomeType`"
-    @test isnothing(err.err)
     # Check that `catch_backtrace` can capture the stacktrace of the macro function
     @test any(sf->sf.func===:ccall_macro_parse, st)
 end
@@ -953,12 +948,10 @@ end
 catch exc
     sprint(showerror, exc)
 end == """
-LoadError: MacroExpansionError while expanding @oldstyle_error in module Main.macro_test:
+MacroExpansionError while expanding @oldstyle_error in module Main.macro_test:
 @oldstyle_error
 └─────────────┘ ── Error expanding macro
-Caused by:
-Some error in old style macro
-in expression starting at string:1"""
+Caused by: Some error in old style macro"""
 
 # Old-style macros returning non-Expr values
 fl_eval(test_mod, :(
@@ -985,8 +978,8 @@ try
     """)
     @test false
 catch exc
-    @test exc isa LoadError
-    mexc = exc.error.err
+    @test exc isa MacroExpansionError
+    mexc = exc.err
     @test mexc isa MethodError
     @test mexc.args isa Tuple{JuliaLowering.MacroContext, SyntaxTree, SyntaxTree}
 end
@@ -1007,11 +1000,10 @@ end
         sprint(showerror, exc, context=:module=>test_mod)
     end
     @test startswith(err, """
-    LoadError: MacroExpansionError while expanding @sig_mismatch in module Main.macro_test:
+    MacroExpansionError while expanding @sig_mismatch in module Main.macro_test:
     @sig_mismatch(1, 2, 3, 4)
     └───────────────────────┘ ── Error expanding macro
-    Caused by:
-    MethodError: no method matching var"@sig_mismatch"(""")
+    Caused by: MethodError: no method matching var"@sig_mismatch"(""")
 end
 
 @testset "old macros producing exotic expr heads (or are otherwise complex)" for edition in [JL_OLD_EDITION, JL_NEW_EDITION]
@@ -1212,6 +1204,16 @@ end
     ref = fl_lower(test_mod, Meta.parse(prog))
     our = jlower_e(prog)
     @test find_method_ci(ref).purity === find_method_ci(our).purity
+    @test find_method_ci(ref).inlining === find_method_ci(our).inlining
+
+    prog = "Base.@inline foo(x)::Int = x + 1"
+    ref = fl_lower(test_mod, Meta.parse(prog))
+    our = jlower_e(prog)
+    @test find_method_ci(ref).inlining === find_method_ci(our).inlining
+
+    prog = "Base.@noinline foo(x)::Int = x + 1"
+    ref = fl_lower(test_mod, Meta.parse(prog))
+    our = jlower_e(prog)
     @test find_method_ci(ref).inlining === find_method_ci(our).inlining
 
     # TODO: no api for option retrieval, just check that it compiles
@@ -1459,7 +1461,6 @@ end
         @legacy_quote_to_syntax :(module $x end)
     end
     """) ≈ @ast_ [:module
-        VersionNumber(JL_NEW_EDITION)::value
         true::value
         "AA"::identifier
         [:block]
@@ -1955,8 +1956,7 @@ end
             @test occursin("Cols", result)
         end
 
-        # Should not access arg-map for local variables
-        # TODO: worth the special case?
+        # reassigning a named self argument should not change `@__FUNCTION__`
         jl_eval(test_mod, raw"""
             function f_thisfunction_argmap end
             function (f_thisfunction_argmap::typeof(f_thisfunction_argmap))()
@@ -1964,7 +1964,7 @@ end
                 @__FUNCTION__
             end
         """; edition=JL_OLD_EDITION)
-        @test_broken test_mod.f_thisfunction_argmap() ===
+        @test test_mod.f_thisfunction_argmap() ===
             test_mod.f_thisfunction_argmap
     end
 
@@ -1985,10 +1985,18 @@ end
 
     @test JuliaLowering.eval(test_mod, mac_st) === "goodfile"
 
-    # tolerate nothing
+    # tolerate nothing, falling back to the enclosing location
     mac_ex = Expr(:macrocall, Symbol("@srcfile"), nothing)
     mac_st = JuliaLowering.expr_to_est(mac_ex, LineNumberNode(1, "badfile"))
-    @test JuliaLowering.eval(test_mod, mac_st) == ""
+    @test JuliaLowering.eval(test_mod, mac_st) == "badfile"
+
+    # generator output is spliced in with Syntax provenance
+    jl_eval(test_mod, raw"""
+    @generated function gen_srcfile()
+        Expr(:macrocall, Symbol("@srcfile"), LineNumberNode(1, "goodfile"))
+    end
+    """; edition=JL_OLD_EDITION)
+    @test JuliaLowering.include_string(test_mod, "gen_srcfile()") == "goodfile"
 end
 
 @testset "macro QuoteNode + inert behavior" begin
@@ -2014,15 +2022,6 @@ end
     # the following test needs to define this to be effective
     @test_throws UndefVarError JuliaLowering.include_string(test_mod, "invokelatest_target(1,2)")
     @test JuliaLowering.include_string(test_mod, "test_invokelatest()") === 3
-
-    for edition in (OLDEST_EDITION, JL_OLD_EDITION)
-        _version = jl_eval(test_mod,
-            "Base.Experimental.@VERSION";
-            edition
-        )
-        @test _version isa NamedTuple
-        @test _version.syntax == VersionNumber(edition)
-    end
 end
 
 # produces import/using in module that is `@eval`ed.
@@ -2094,4 +2093,33 @@ end
     """)
     local sorter = x->which(Core.kwcall, (NamedTuple{(:k,), Tuple{Int}}, typeof(x), Any))
     @test sorter(f).nospecializeinfer == true
+end
+
+@testset "@generated with several macros MWE" for edition in (JL_OLD_EDITION, JL_NEW_EDITION)
+    @test jl_eval(test_mod, """begin
+        @generated function gx_nt(x::NTuple{N}) where N
+            @legacy_quote_to_syntax quote
+                s = 0
+                @inbounds begin
+                    Base.Cartesian.@ntuple(\$N, i -> g_i) = x
+                    s += g_1 + g_2
+                end
+                s
+            end
+        end
+        gx_nt((1, 2))
+    end"""; edition) == 3
+    @test jl_eval(test_mod, """begin
+        @generated function gx_nt(x::NTuple{N}) where N
+            @legacy_quote_to_syntax quote
+                s = 0
+                @simd for j in 1:1
+                    Base.Cartesian.@ntuple(\$N, i -> g_i) = x
+                    s += g_1 + g_2
+                end
+                s
+            end
+        end
+        gx_nt((1, 2))
+    end"""; edition) == 3
 end

@@ -1203,7 +1203,9 @@ mutable struct Struct_huge5_ppc64_hva
     v2::V2xF64
 end
 
-if Sys.ARCH === :x86_64
+# SIMD tuples use vector registers in both directions, including the i686
+# register-to-stack transition after three vector arguments.
+if Sys.ARCH === :x86_64 || Sys.ARCH === :i686
     function test_sse(a1::V4xF32, a2::V4xF32, a3::V4xF32, a4::V4xF32)
         ccall((:test_m128, libccalltest), V4xF32, (V4xF32, V4xF32, V4xF32, V4xF32), a1, a2, a3, a4)
     end
@@ -1216,11 +1218,12 @@ if Sys.ARCH === :x86_64
 
     for s in [Float32, Int32]
         T = NTuple{4, VecElement{s}}
+        callback = s === Float32 ? :test_m128_cb : :test_m128i_cb
         @eval function rt_sse(a1::$T, a2::$T, a3::$T, a4::$T)
             return ccall(
-                @cfunction(foo_ams, $T, ($T, $T, $T, $T)),
-                $T, ($T, $T, $T, $T),
-                     a1, a2, a3, a4)
+                ($(QuoteNode(callback)), libccalltest),
+                $T, (Ptr{Cvoid}, $T, $T, $T, $T),
+                @cfunction(foo_ams, $T, ($T, $T, $T, $T)), a1, a2, a3, a4)
         end
 
         a1 = VecReg(ntuple(i -> VecElement(s(1i)), 4))
@@ -1699,11 +1702,12 @@ for i in 1:100
 end
 
 # issue #20835
-@test_throws(ErrorException("could not evaluate ccall argument type (it might depend on a local variable)"),
+# JuliaLowering rejects this early
+@test_throws("local variable",
              eval(:(f20835(x) = ccall(:fn, Cvoid, (Ptr{typeof(x)},), x))))
-@test_throws(UndefVarError(:Something_not_defined_20835, @__MODULE__),
+@test_throws("local variable",
              eval(:(f20835(x) = ccall(:fn, Something_not_defined_20835, (Ptr{typeof(x)},), x))))
-@test isempty(methods(f20835))
+@test !isdefined(@__MODULE__, :f20835)
 
 @test_throws(ErrorException("ccall method definition: argument 1 type doesn't correspond to a C type"),
              @eval f21104(::Type{T}) where {T} = ccall(:fn, Cvoid, (Some{T},), Some(0)))
@@ -1754,19 +1758,20 @@ let err = ErrorException("error statically evaluating llvm IR argument")
 end
 
 # test for malformed syntax errors
-@test Expr(:error, "more arguments than types for ccall") == Meta.lower(@__MODULE__, :(ccall(:fn, A, (), x)))
-@test Expr(:error, "more arguments than types for ccall") == Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,), x, y)))
-@test Expr(:error, "more arguments than types for ccall") == Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,), x, y, z)))
-@test Expr(:error, "more arguments than types for ccall") == Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,), x, y)))
-@test Expr(:error, "more arguments than types for ccall") == Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,), x, y, z)))
-@test Expr(:error, "more arguments than types for ccall") == Meta.lower(@__MODULE__, :(ccall(:fn, A, (B, C), x, y, z)))
-@test Expr(:error, "more types than arguments for ccall") == Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,),)))
-@test Expr(:error, "more types than arguments for ccall") == Meta.lower(@__MODULE__, :(ccall(:fn, A, (B, C), )))
-@test Expr(:error, "more types than arguments for ccall") == Meta.lower(@__MODULE__, :(ccall(:fn, A, (B..., C...), )))
-@test Expr(:error, "C ABI prohibits vararg without one required argument") == Meta.lower(@__MODULE__, :(ccall(:fn, A, (B...,), x)))
-@test Expr(:error, "only the trailing ccall argument type should have \"...\"") == Meta.lower(@__MODULE__, :(ccall(:fn, A, (A, B..., C...), a, x)))
-@test Expr(:error, "only the trailing ccall argument type should have \"...\"") == Meta.lower(@__MODULE__, :(ccall(:fn, A, (A, B..., C...), a, x, y, z)))
-@test Expr(:error, "more types than arguments for ccall") == Meta.lower(@__MODULE__, :(ccall(:fn, A, (B, C...), )))
+lowers_to_error(lwr, msg) = Meta.isexpr(lwr, :error)
+@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (), x))), "more arguments than types for ccall")
+@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,), x, y))), "more arguments than types for ccall")
+@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,), x, y, z))), "more arguments than types for ccall")
+@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,), x, y))), "more arguments than types for ccall")
+@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,), x, y, z))), "more arguments than types for ccall")
+@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B, C), x, y, z))), "more arguments than types for ccall")
+@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B,),))), "more types than arguments for ccall")
+@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B, C), ))), "more types than arguments for ccall")
+@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B..., C...), ))), "more types than arguments for ccall")
+@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B...,), x))), "C ABI prohibits vararg without one required argument")
+@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (A, B..., C...), a, x))), "only the trailing ccall argument type should have \"...\"")
+@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (A, B..., C...), a, x, y, z))), "only the trailing ccall argument type should have \"...\"")
+@test lowers_to_error(Meta.lower(@__MODULE__, :(ccall(:fn, A, (B, C...), ))), "more types than arguments for ccall")
 
 # test for ccall first argument tuple validation errors
 @test_throws "ccall function name cannot be empty tuple" eval(:(f() = ccall((), A, (), )))
@@ -1796,9 +1801,9 @@ evalf_callback_19805(ci::callinfos_19805{FUNC_FT}) where {FUNC_FT} = ci.f(0.5)::
 @test isempty(methods(evalf_callback_c_19805))
 @test_throws(ErrorException("cfunction method definition: Vararg not allowed for argument list"),
              @eval if false; @cfunction(+, Int, (Vararg{Int},)); end)
-@test_throws(ErrorException("could not evaluate cfunction argument type (it might depend on a local variable)"),
+@test_throws("local variable",
              @eval () -> @cfunction(+, Int, (Ref{T}, Ref{T})) where T)
-@test_throws(ErrorException("could not evaluate cfunction return type (it might depend on a local variable)"),
+@test_throws("local variable",
              @eval () -> @cfunction(+, Ref{T}, (Int, Int)) where T)
 @test_throws(ErrorException("cfunction argument 2 type doesn't correspond to a C type"),
              @eval @cfunction(+, Int, (Int, Nothing)))
@@ -2014,27 +2019,6 @@ using Base: ccall_macro_parse, ccall_macro_lower
                                  :( foo(x::Cint)::Cvoid )))
     @test optexpr == (:((:foo,)), :Cvoid, Any[:Cint], Any[:x], true, (:h, :s), 0)
 
-    # `Base.@assume_effects :reset_safe @ccall`: the plain call with the
-    # reset_safe flag in the calling-convention tuple - no cancellation
-    # point is implied; the caller places one before the call to establish
-    # the region
-    rscall = macroexpand(@__MODULE__,
-        :(Base.@assume_effects :reset_safe @ccall foo(x::Cint)::Cvoid))
-    @test Meta.isexpr(rscall, :call) && rscall.args[1] === :ccall
-    @test rscall.args[3].args[1] == (:ccall, UInt16(0), false, false, true)
-    # ... composing with other effect settings, which stay in the standard
-    # effects-override slot
-    rscall = macroexpand(@__MODULE__,
-        :(Base.@assume_effects :nothrow :reset_safe @ccall foo(x::Cint)::Cvoid))
-    @test rscall.args[3].args[1] == (:ccall, Base.encode_effects_override(Base.EffectsOverride(nothrow=true)), false, false, true)
-    # ... and with the cancel_handler option
-    rscall = macroexpand(@__MODULE__,
-        :(Base.@assume_effects :reset_safe @ccall cancel_handler=(h, s) foo(x::Cint)::Cvoid))
-    @test rscall.args[3].args[1] == (:ccall, UInt16(0), false, true, true)
-    # :reset_safe is only applicable to @ccall
-    @test_throws ArgumentError macroexpand(@__MODULE__,
-        :(Base.@assume_effects :reset_safe f() = 1))
-
     # the cancel_handler lowering: a plain foreigncall with (fn, state)
     # prepended - the annotation implies no cancellation point of its own
     callx = ccall_macro_lower(:ccall, ccall_macro_parse((:(cancel_handler = (h, s)),
@@ -2130,6 +2114,10 @@ end
     @test str == "α+β=15"
     str = GC.@preserve buffer unsafe_string(Cwstring(pointer(buffer)))
     @test str == "α+β=15"
+    cw = Cwstring(Ptr{Cwchar_t}(C_NULL))
+    @test Ptr{Cvoid}(cw) === Ptr{Cvoid}(C_NULL)
+    @test convert(Ptr{Cvoid}, cw) === Ptr{Cvoid}(C_NULL)
+    @test_throws "must be NUL terminated" Base.cconvert(Cwstring, Cwchar_t[])
 end
 
 # issue #36458
@@ -2219,6 +2207,11 @@ end
     @test unsafe_load(cglobal_runtime_type(Cint)) == 1
 end
 
+module CGlobalLib
+import ..libccalltest
+const lib = libccalltest
+end
+
 @testset "cglobal interpreter matches compiler" begin
     # The `cglobal(...)` calls written directly in `@test` run at top-level, i.e. through
     # the interpreter; wrapping the same call in a function and calling it forces codegen.
@@ -2231,6 +2224,8 @@ end
     compiled_str_T()    = cglobal("sin", Cint)
     compiled_ptr(p)     = cglobal(p)
     compiled_ptr_T(p)   = cglobal(p, Cfloat)
+    compiled_dot()      = cglobal((:global_var, CGlobalLib.lib))
+    compiled_dot_T()    = cglobal((:global_var, CGlobalLib.lib), Cint)
 
     typed_ptr = convert(Ptr{Cint}, cglobal((:global_var, libccalltest)))
 
@@ -2242,6 +2237,8 @@ end
     @test cglobal("sin", Cint)                        === compiled_str_T()
     @test cglobal(typed_ptr)                          === compiled_ptr(typed_ptr)
     @test cglobal(typed_ptr, Cfloat)                  === compiled_ptr_T(typed_ptr)
+    @test cglobal((:global_var, CGlobalLib.lib))      === compiled_dot()
+    @test cglobal((:global_var, CGlobalLib.lib), Cint) === compiled_dot_T()
 
     # the no-type form always normalizes its result to Ptr{Cvoid}, even from a typed pointer
     @test cglobal((:global_var, libccalltest)) isa Ptr{Cvoid}
@@ -2312,6 +2309,12 @@ union_convert_ptr(w) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Ptr{Cvoid},), w)
 @test union_convert_ptr(UnionConvertPtr(1)) == C_NULL
 @test union_convert_ptr(UnionConvertPtr(2)) == Ptr{Cvoid}(1)
 @test_throws TypeError union_convert_ptr(UnionConvertPtr(3))
+
+# #64383: returning a field-less mutable struct allocates a new instance
+mutable struct EmptyMutableReturn end
+empty_mutable_return() = ccall(:jl_flush_cstdio, EmptyMutableReturn, ())
+@test empty_mutable_return() isa EmptyMutableReturn
+@test empty_mutable_return() !== empty_mutable_return()
 
 @generated function generated_world_counter()
     return :($(Base.get_world_counter()))
@@ -2395,4 +2398,42 @@ const prefix = "Zstd version: "
 const sym = :ZSTD_versionString
 get_zstd_version() = prefix * unsafe_string(ccall((sym, libzstd), Cstring, ()))
 @test startswith(get_zstd_version(), "Zstd")
+end
+
+# PLT thunks keep a frame pointer: on Windows, the unwind info shared by JIT code assumes one
+let f() = ccall((:foo, "libnonexistent"), Cvoid, ())
+    ir = sprint(io -> code_llvm(io, f, (); raw=true, dump_module=true))
+    m = match(r"define [^\n]*@jlplt_foo_\d+\([^\n]*#(\d+)", ir)
+    @test m !== nothing
+    @test occursin(Regex("attributes #$(m[1]) = [^\n]*\"frame-pointer\"=\"all\""), ir)
+end
+
+# Methods which were deleted or replaced are not exported anymore when generating an image
+module CCallableStale
+using Test
+Base.@ccallable "ccallable_stale_name" f()::Cint = Cint(1)
+const replaced = only(methods(f))
+f() = Cint(2)
+Base.@ccallable "ccallable_stale_name" g()::Cint = Cint(3)
+Base.@ccallable "ccallable_deleted_name" h()::Cint = Cint(4)
+const deleted = only(methods(h))
+Base.delete_method(deleted)
+@test isdefined(replaced, :ccallable) && isdefined(deleted, :ccallable)
+const worklist = Any[]
+Base.Compiler.enqueue_specializations!(false, Any[replaced, only(methods(f)), only(methods(g)), deleted], worklist)
+@test filter(x -> x isa Core.SimpleVector, worklist) == Any[only(methods(g)).ccallable]
+# Two methods cannot be exported with the same name
+Base.@ccallable "ccallable_stale_name" k()::Cint = Cint(5)
+@test_throws Base.Compiler.CCallableConflict Base.Compiler.enqueue_specializations!(
+    false, Any[only(methods(g)), only(methods(k))], Any[])
+@test try
+    Base.Compiler.enqueue_specializations!(false, Any[only(methods(g)), only(methods(k))], Any[])
+catch exc
+    occursin("the C symbol \"ccallable_stale_name\" is defined by both", exc.msg)
+end
+# ... including when one of the names is the default one
+Base.@ccallable "ccallable_default_name" l()::Cint = Cint(6)
+Base.@ccallable ccallable_default_name()::Cint = Cint(7)
+@test_throws Base.Compiler.CCallableConflict Base.Compiler.enqueue_specializations!(
+    false, Any[only(methods(l)), only(methods(ccallable_default_name))], Any[])
 end

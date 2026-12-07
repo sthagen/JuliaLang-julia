@@ -87,12 +87,44 @@ let
 end
 """) == (c=3, d=0, a=1, e=5)
 
-@test JuliaLowering.include_string(test_mod, """
+@test jl_eval(test_mod, """
 let
     kws = (;)
     kwtest(; kws..., kws...)
 end
 """) == "non-kw version of kwtest"
+
+@test jl_eval(test_mod, """
+kwtest(;)
+""") == "non-kw version of kwtest"
+
+@test jl_eval(test_mod, """
+kwtest(; Base.identity)
+""") == (identity=Base.identity,)
+
+@test jl_eval(test_mod, """
+kwtest(; :k => 1)
+""") == (k=1,)
+
+@test jl_eval(test_mod, """
+let
+    p = (:b, 2)
+    nt = (c = 3,)
+    kwtest(; :a => 1, p[1] => p[2], nt.c)
+end
+""") == (a=1, b=2, c=3)
+
+# positional and kwargs should always be evaluated left-to-right
+@test jl_eval(test_mod, """
+let
+    log = Int[]
+    f(x) = (push!(log, x); x)
+    g(args...; kws...) = nothing
+    g(f(1), f(2); a = f(3), b = f(4))
+    g(f(5), a = f(6), f(7); b = f(8))
+    log
+end
+""") == 1:8
 
 # literal_pow
 @test JuliaLowering.include_string(test_mod, """
@@ -467,6 +499,13 @@ end
     @test only(methods(test_mod.f_slotflags)).called == 0b0100
     @test only(methods(test_mod.f_slotflags_broadcast)).called == 0b0001
     @test only(methods(test_mod.f_slotflags_broadcast_kw)).called == 0b0001
+
+    JuliaLowering.include_string(test_mod, """
+    f45162(f) = f(x=1)
+    f45162_2(f) = f([]...)
+    """)
+    @test first(methods(test_mod.f45162)).called != 0
+    @test first(methods(test_mod.f45162_2)).called != 0
 end
 
 @testset "nospecialize" begin
@@ -755,6 +794,14 @@ end
         @test f(1, kw=2, a=3) == (1,:kw=>2,:a=>3)
         test_arg_specialized(f, 1)
     end
+
+    # A closure stores a captured nospecialized argument in an `Any` field
+    @test JuliaLowering.include_string(test_mod, """
+    begin
+        f_nospecialize_capture(@nospecialize(x)) = () -> x
+        fieldtypes(typeof(f_nospecialize_capture(1)))
+    end
+    """) == (Any,)
 
     # macros already mark all non-internal args nospecialize
     @testset "macro definitions" begin
@@ -1498,7 +1545,7 @@ end
     end
     """) isa Function
 
-    # final default arg may always be splatted, even if no-op or followed by va
+    # final default arg may always be splatted, even if no-op
     @test JuliaLowering.include_string(test_mod, """
     let
         f = function (x=1...)
@@ -1507,16 +1554,6 @@ end
         f(), f(2), try; f(9,9); catch e; "fail"; end
     end
     """) === (1, 2, "fail")
-    @test JuliaLowering.include_string(test_mod, """
-    let
-        f = function (x=1..., args...)
-            x, args
-        end
-        f(), f(2), f(3,4,5)
-    end
-    """) === ((1, ()),
-              (2, ()),
-              (3, (4,5)))
 end
 
 @testset "first-arg destructuring" begin
@@ -1561,15 +1598,51 @@ end
 end
 
 @testset "anonymous static parameters" begin
-    # `where _` declares a static parameter which can never be referenced
-    @test_warn r"declares type variable _" @test JL.include_string(
-        test_mod, "f_anon_sp(x) where _ = x; f_anon_sp(42)") == 42
-    @test_warn r"declares type variable _" @test JL.include_string(
-        test_mod, "f_anon_sp2(x::T) where {T, _} = (x, T); f_anon_sp2(1.5)") == (1.5, Float64)
+    # `where _` declares a static parameter which can never be referenced. In the
+    # old edition, it is mangled into an unused (but nameable) type variable for
+    # flisp compatibility (#60626), so the method definition warns.
+    @test_warn r"declares type variable _" @test jl_eval(
+        test_mod, "f_anon_sp(x) where _ = x; f_anon_sp(42)"; edition=JL_OLD_EDITION) == 42
+    @test_warn r"declares type variable _" @test jl_eval(
+        test_mod, "f_anon_sp2(x::T) where {T, _} = (x, T); f_anon_sp2(1.5)";
+        edition=JL_OLD_EDITION) == (1.5, Float64)
     @test_throws LoweringError jl_eval(
         test_mod, "f_anon_sp3(x) where {_, _} = x"; edition=JL_OLD_EDITION)
-    @test_throws LoweringError JL.include_string(
-        test_mod, "f_anon_sp3(x) where {_, _} = x")
+
+    # In the new edition, `_` static parameters are truly anonymous
+    @test_nowarn @test jl_eval(
+        test_mod, "f_anon_sp_new(x) where _ = x; f_anon_sp_new(42)";
+        edition=JL_NEW_EDITION) == 42
+    @test_nowarn @test jl_eval(
+        test_mod, "f_anon_sp2_new(x::T) where {T, _} = (x, T); f_anon_sp2_new(1.5)";
+        edition=JL_NEW_EDITION) == (1.5, Float64)
+    @test jl_eval(
+        test_mod, "f_anon_sp3_new(x) where {_, _} = x; f_anon_sp3_new(3)";
+        edition=JL_NEW_EDITION) == 3
+end
+
+@testset "first arg `curly`" begin
+    @eval test_mod struct first_arg_curly{T, U}; x::T; y::U; end
+
+    @test jl_eval(test_mod, raw"""
+    first_arg_curly{Int, Int}() = first_arg_curly(1, 1)
+    """) === nothing
+    @test test_mod.first_arg_curly{Int, Int}() == test_mod.first_arg_curly(1,1)
+
+    @test jl_eval(test_mod, raw"""
+    @eval ($first_arg_curly{Bool, Bool})() = first_arg_curly(true, true)
+    """) === nothing
+    @test test_mod.first_arg_curly{Bool, Bool}() == test_mod.first_arg_curly(true, true)
+
+    @test jl_eval(test_mod, raw"""
+    first_arg_curly{Int}{String}() = first_arg_curly(1, "foo")
+    """) === nothing
+    @test test_mod.first_arg_curly{Int, String}() == test_mod.first_arg_curly(1,"foo")
+
+    @test jl_eval(test_mod, raw"""
+    @eval ($first_arg_curly{Bool}{String})() = first_arg_curly(true, "foo")
+    """) === nothing
+    @test test_mod.first_arg_curly{Bool, String}() == test_mod.first_arg_curly(true,"foo")
 end
 
 @testset "first arg `where`" begin
@@ -1681,19 +1754,12 @@ end
 end
 
 @testset "Consequences of accepting badly-parsed anonymous forms" begin
-    # kw
-    @test jl_eval(test_mod,
-                  Expr(:call,
-                       Expr(:function, Expr(:kw, :a, 1),
-                            Expr(:block, Expr(:tuple, :a))),
-                       ); edition=JL_NEW_EDITION) == (1,)
-
     # empty block
     @test jl_eval(test_mod,
                   Expr(:call,
                        Expr(:function, Expr(:block),
                             Expr(:block, Expr(:tuple))),
-                       ); edition=JL_NEW_EDITION) == ()
+                       )) == ()
 
     # unwrapped or block-wrapped arg
     @testset for a1 in [:a, Expr(:(::), :a, :Int)],
@@ -1702,14 +1768,9 @@ end
 
         @test jl_eval(test_mod,
                       Expr(:call,
-                           Expr(:function, wrap_where(a2),
-                                Expr(:block, Expr(:tuple, :a))),
-                           1); edition=JL_NEW_EDITION) == (1,)
-        @test jl_eval(test_mod,
-                      Expr(:call,
                            Expr(:function, wrap_where(Expr(:block, a2)),
                                 Expr(:block, Expr(:tuple, :a))),
-                           1); edition=JL_NEW_EDITION) == (1,)
+                           1)) == (1,)
     end
 
     # two-arg block
@@ -1717,7 +1778,7 @@ end
                   Expr(:call,
                        Expr(:function, Expr(:block, :a, :b),
                             Expr(:block, Expr(:tuple, :a, :b))),
-                       1, Expr(:kw, :b, 2)); edition=JL_NEW_EDITION) == (1,2)
+                       1, Expr(:kw, :b, 2))) == (1,2)
 end
 
 @testset "assignment to where-wrapped-tuple" begin
@@ -1795,7 +1856,7 @@ end
     local genfunc_s, genfunc_f
     @eval test_mod import JuliaLowering.@legacy_quote_to_syntax
 
-    @testset "returning special syntax forms" begin
+    edition == JL_OLD_EDITION && @testset "returning special syntax forms" begin
         @test jl_eval(test_mod, raw"""
         begin
             @generated f_gen_nothing() = nothing
@@ -1846,10 +1907,42 @@ end
         """; edition) == GlobalRef(Core, :nothing)
     end
 
+    @testset "non-`Syntax` from the generator" begin
+        for (name, ret, expected) in [("expr", ":(x.a + 1)", 2),
+                                      ("sym", ":x", (a=1,)),
+                                      ("lit", "1", 1)],
+            (how, kw, args) in [("return", "return ", "x"),
+                                ("last", "", "x"),
+                                ("spliced", "", "x; k=1")]
+            code = """begin
+                @generated function f_gen_$(how)_$name($args)
+                    $kw$ret
+                end
+                f_gen_$(how)_$name((a=1,))
+            end
+            """
+            if edition == JL_OLD_EDITION
+                @test jl_eval(test_mod, code; edition) == expected
+            else
+                @test_throws "expected `Syntax` from generated function" jl_eval(
+                    test_mod, code; edition)
+            end
+        end
+
+        @test jl_eval(test_mod, raw"""
+        begin
+            @generated function f_gen_return_syntax(x)
+                return @legacy_quote_to_syntax :(x.a + $(fieldcount(x)))
+            end
+            f_gen_return_syntax((a=1,))
+        end
+        """; edition) == 2
+    end
+
     @test jl_eval(test_mod, raw"""
     begin
         @generated function f_gen_trivial(x)
-            x
+            @legacy_quote_to_syntax :($x)
         end
 
         f_gen_trivial(1), f_gen_trivial(Int[1])
@@ -1860,7 +1953,7 @@ end
     begin
         function f_gen_trivial_if(x)
             if @generated
-                x
+                @legacy_quote_to_syntax :($x)
             else
                 :($x, "nongen")
             end
@@ -1871,15 +1964,15 @@ end
     """; edition) == (Int, Vector{Int})
 
     @testset "anonymous forms" begin
-        @test jl_eval(test_mod, """
+        @test jl_eval(test_mod, raw"""
         let
-            f = @generated function (x); x; end
+            f = @generated function (x); @legacy_quote_to_syntax(:($x)); end
             f(1), f(Int[1])
         end
         """; edition) == (Int, Vector{Int})
-        @test jl_eval(test_mod, """
+        @test jl_eval(test_mod, raw"""
         let
-            f = (x)->(if @generated(); x; else; "nongen"; end)
+            f = (x)->(if @generated(); @legacy_quote_to_syntax(:($x)); else; "nongen"; end)
             f(1), f(Int[1])
         end
         """; edition) == (Int, Vector{Int})
@@ -1889,7 +1982,7 @@ end
         genfunc_s = raw"""
         function ((d1,d2)::T) where {T}
             if @generated
-                :($T, "gen")
+                @legacy_quote_to_syntax :($T, "gen")
             else
                 :($T, "nongen")
             end
@@ -1903,7 +1996,7 @@ end
         genfunc_s = raw"""
         function ((d1,d2)::T) where {T}
             if @generated
-                :(d1, d2, $T, "gen")
+                @legacy_quote_to_syntax :(d1, d2, $T, "gen")
             else
                 :($T, "nongen")
             end
@@ -1918,37 +2011,37 @@ end
         # body is a `quote`/`Expr(:block)` (not a bare single expression): the
         # implicit `(names...) = <arg>` prologue must reach the generated code.
         @test jl_eval(test_mod, raw"""
-            @generated function fds_named(x, (a, b)); quote a + b end; end
+            @generated function fds_named(x, (a, b)); @legacy_quote_to_syntax quote a + b end; end
             fds_named(1, (2, 3))
         """; edition) == 5
         # Same, with the generated body built as an explicit `Expr(:block, ...)`.
-        @test jl_eval(test_mod, raw"""
+        edition == JL_OLD_EDITION && @test jl_eval(test_mod, raw"""
             @generated function fds_exprblock(x, (a, b)); Expr(:block, :(a + b)); end
             fds_exprblock(1, (2, 3))
         """; edition) == 5
         # Nested destructuring.
         @test jl_eval(test_mod, raw"""
-            @generated function fds_nested(x, (a, (b, c))); quote a + b + c end; end
+            @generated function fds_nested(x, (a, (b, c))); @legacy_quote_to_syntax quote a + b + c end; end
             fds_nested(1, (2, (3, 4)))
         """; edition) == 9
         # Destructured first argument.
         @test jl_eval(test_mod, raw"""
-            @generated function fds_first((a, b)); quote a + b end; end
+            @generated function fds_first((a, b)); @legacy_quote_to_syntax quote a + b end; end
             fds_first((2, 3))
         """; edition) == 5
         # Positional vararg after a destructured argument.
         @test jl_eval(test_mod, raw"""
-            @generated function fds_va((a, b), xs...); quote a + b + length(xs) end; end
+            @generated function fds_va((a, b), xs...); @legacy_quote_to_syntax quote a + b + length(xs) end; end
             fds_va((2, 3), 10, 20)
         """; edition) == 7
         # Destructured argument alongside keyword arguments.
         @test jl_eval(test_mod, raw"""
-            @generated function fds_kw((a, b); k=0); quote a + b + k end; end
+            @generated function fds_kw((a, b); k=0); @legacy_quote_to_syntax quote a + b + k end; end
             fds_kw((2, 3); k=10)
         """; edition) == 15
         # Multiple destructured args
         @test jl_eval(test_mod, raw"""
-            @generated function fds_multi((a, b), (c, d)); quote a + b + c + d end; end
+            @generated function fds_multi((a, b), (c, d)); @legacy_quote_to_syntax quote a + b + c + d end; end
             fds_multi((1, 2), (3, 4))
         """; edition) == 10
     end
@@ -1957,7 +2050,7 @@ end
         genfunc_f = jl_eval(test_mod, raw"""
         function (parg::Tuple{T}; kw) where {T}
             if @generated
-                :($parg, $T, $kw, "gen")
+                @legacy_quote_to_syntax :($parg, $T, $kw, "gen")
             else
                 :($parg, $T, $kw, "nongen")
             end
@@ -1971,7 +2064,7 @@ end
         genfunc_f = jl_eval(test_mod, raw"""
         function (parg::Tuple{T}; kw::Vector{T}) where {T}
             if @generated
-                :($parg, $T, $kw, "gen")
+                @legacy_quote_to_syntax :($parg, $T, $kw, "gen")
             else
                 :($parg, $T, $kw, "nongen")
             end
@@ -1985,7 +2078,7 @@ end
         genfunc_f = jl_eval(test_mod, raw"""
         function (; kw::T, rkw...) where {T}
             if @generated
-                :($T, $kw, $rkw, "gen")
+                @legacy_quote_to_syntax :($T, $kw, $rkw, "gen")
             else
                 :($T, $kw, $rkw, "nongen")
             end
@@ -2002,7 +2095,7 @@ end
     @test jl_eval(test_mod, raw"""
     begin
         @generated function f_gen(x::NTuple{N,T}) where {N,T}
-            quote
+            @legacy_quote_to_syntax quote
                 ($x, $N, $T)
             end
         end
@@ -2011,10 +2104,10 @@ end
     end
     """; edition) == (NTuple{5,Int}, 5, Int)
 
-    @test jl_eval(test_mod, """
+    @test jl_eval(test_mod, raw"""
     begin
         @generated function f_gen_unnamed_args(::Type{T}, y, ::Type{U}) where {T, U}
-            return (T, y, U)
+            return @legacy_quote_to_syntax :($((T, y, U)))
         end
 
         f_gen_unnamed_args(Int, UInt8(3), Float64)
@@ -2029,7 +2122,7 @@ end
                 if N == 2
                     error("intentionally broken codegen (will trigger nongen branch)")
                 end
-                quote
+                @legacy_quote_to_syntax quote
                     unshared = (:gen, ($x, $N, $T))
                 end
             else
@@ -2048,7 +2141,7 @@ end
     begin
         @generated function f_gen_calls_macros(x::T) where {T}
             s = @raw_str "foo"
-            :(@raw_str $s)
+            @legacy_quote_to_syntax :(@raw_str $s)
         end
         f_gen_calls_macros(1)
     end
@@ -2056,9 +2149,9 @@ end
     @test jl_eval(test_mod, raw"""begin
         @generated function calls_versioned_macro(::Type{T}, ::Val{i}) where {T, i}
             i isa Integer || @goto err
-            return i
+            return @legacy_quote_to_syntax :($i)
             @label err
-            return 0
+            return @legacy_quote_to_syntax :(0)
         end
 
         calls_versioned_macro(Tuple{Int}, Val(1))
@@ -2088,7 +2181,7 @@ end
             @generated function g_anon_opt(x,
                                            ::Val{A}=Val(false),
                                            ::Val{B}=Val(false)) where {A,B}
-                :( (x, A, B) )
+                @legacy_quote_to_syntax :( (x, A, B) )
             end
             g_anon_opt(1)
         end
@@ -2103,7 +2196,7 @@ end
         @test jl_eval(test_mod, raw"""
         begin
             @generated function g_anon_kw(::Val{A}, ::Val{B}; kw=1) where {A,B}
-                :( (A, B, kw) )
+                @legacy_quote_to_syntax :( (A, B, kw) )
             end
             g_anon_kw(Val(1), Val(2))
         end
@@ -2115,7 +2208,7 @@ end
         @test jl_eval(test_mod, raw"""
         begin
             @generated function g_anon_underscore(_, _, z=10)
-                :( z )
+                @legacy_quote_to_syntax :( z )
             end
             g_anon_underscore(:a, :b)
         end
@@ -2126,7 +2219,7 @@ end
         @test jl_eval(test_mod, raw"""
         begin
             @generated function g_named_anon(a, ::Val{A}, ::Val{B}=Val(0); k=7) where {A,B}
-                :( (a, A, B, k) )
+                @legacy_quote_to_syntax :( (a, A, B, k) )
             end
             g_named_anon("hi", Val(1))
         end
@@ -2136,7 +2229,7 @@ end
         @test jl_eval(test_mod, raw"""
         begin
             @generated function g_one_anon(x, ::Val{A}; k=3) where {A}
-                :( (x, A, k) )
+                @legacy_quote_to_syntax :( (x, A, k) )
             end
             g_one_anon(1, Val(2))
         end
@@ -2148,7 +2241,7 @@ end
         @test jl_eval(test_mod, raw"""
         begin
             @generated function g_user_hasharg(var"#arg#", ::Val{A}=Val(0)) where {A}
-                :( (var"#arg#", A) )
+                @legacy_quote_to_syntax :( (var"#arg#", A) )
             end
             g_user_hasharg(5)
         end
@@ -2169,16 +2262,44 @@ end
             @generated function find_first_eq(x, itr::I) where {
                     N, I <: Tuple{Vararg{Any, N}}
                 }
-                return :(Base.Cartesian.@nif $(N + 1) d -> (x == getfield(itr, d)) d -> (d) d -> (nothing))
+                return @legacy_quote_to_syntax :(Base.Cartesian.@nif $(N + 1) d -> (x == getfield(itr, d)) d -> (d) d -> (nothing))
             end
             (find_first_eq(20, (10, 20, 30)), find_first_eq(99, (10, 20, 30)))
         end"""; edition) === (2, nothing)
         @test jl_eval(test_mod, raw"""begin
             @generated function nif_uses_sparam(x, ::Type{T}) where {T}
-                return :(Base.Cartesian.@nif 2 d -> (x isa T) d -> (T) d -> (nothing))
+                return @legacy_quote_to_syntax :(Base.Cartesian.@nif 2 d -> (x isa T) d -> (T) d -> (nothing))
             end
             nif_uses_sparam(1, Int)
         end"""; edition) === Int
+    end
+
+    @testset "global assignment in generated body (issue #33243)" begin
+        m = Module()
+        jl_eval(m, """
+        using JuliaLowering: @legacy_quote_to_syntax
+        @generated function f33243()
+            @legacy_quote_to_syntax :(global x33243 = 2)
+        end
+        """; edition)
+        @test_throws ErrorException jl_eval(m, "f33243()"; edition)
+        @test jl_eval(m, "global x33243::Any; (f33243(), x33243)"; edition) === (2, 2)
+    end
+
+    @testset "macros in generated body expand in the staging world" begin
+        # The generator runs in its definition world, but its result is lowered
+        # in the world it is generated for (like flisp, which uses the latest)
+        m = Module()
+        jl_eval(m, """
+        using JuliaLowering: @legacy_quote_to_syntax
+        @generated gen_later_macro(x) = @legacy_quote_to_syntax :(@later_macro)
+        macro later_macro() @legacy_quote_to_syntax :(1) end
+        macro redefined_macro() @legacy_quote_to_syntax :(1) end
+        @generated gen_redefined_macro(x) = @legacy_quote_to_syntax :(@redefined_macro)
+        macro redefined_macro() @legacy_quote_to_syntax :(2) end
+        """; edition)
+        @test jl_eval(m, "gen_later_macro(0)"; edition) === 1
+        @test jl_eval(m, "gen_redefined_macro(0)"; edition) === 2
     end
 end
 

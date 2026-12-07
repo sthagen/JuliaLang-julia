@@ -62,8 +62,7 @@ JL_DLLEXPORT void jl_scan_method_source_now(jl_method_t *m, jl_value_t *src) JL_
             if (jl_is_globalref(stmt)) {
                 jl_globalref_t *gr = (jl_globalref_t*)stmt;
                 jl_binding_t *b = gr->binding;
-                if (!b)
-                    b = jl_get_module_binding(gr->mod, gr->name, 1);
+                assert(b);
                 any_implicit |= jl_maybe_add_binding_backedge(b, (jl_value_t*)m, m);
             }
         }
@@ -274,9 +273,9 @@ static jl_value_t *resolve_definition_effects(jl_value_t *expr, jl_module_t *mod
         jl_value_t *cc = jl_quotenode_value(jl_exprarg(e, 4));
         if (!jl_is_symbol(cc)) {
             JL_TYPECHK(ccall method definition, tuple, cc);
-            if (jl_nfields(cc) < 3 || jl_nfields(cc) > 5) {
+            if (jl_nfields(cc) < 3 || jl_nfields(cc) > 4) {
                 jl_error("In ccall calling convention, expected a symbol or a "
-                         "(cconv, effects, gc_safe[, cancel_handler[, reset_safe]]) tuple.");
+                         "(cconv, effects, gc_safe[, cancel_handler]) tuple.");
             }
             JL_TYPECHK(ccall method definition, symbol, jl_get_nth_field(cc, 0));
             JL_TYPECHK(ccall method definition, uint16, jl_get_nth_field(cc, 1));
@@ -641,7 +640,7 @@ jl_code_info_t *jl_new_code_info_from_ir(jl_expr_t *ir)
     jl_gc_write(li, li->ssavaluetypes, jl_value_t, jl_box_long(nssavalue));
 
     // Flags that need to be copied to slotflags
-    const uint8_t vinfo_mask = 8 | 16 | 32 | 64;
+    const uint8_t vinfo_mask = 8 | 16 | 64;
     int i;
     for (i = 0; i < nslots; i++) {
         jl_value_t *vi = jl_array_ptr_ref(vis, i);
@@ -781,6 +780,10 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         // so it doesn't get confused for inference results.
         jl_code_info_t *src = (jl_code_info_t*)jl_atomic_load_relaxed(&uninferred_ci->inferred);
         assert(jl_is_code_info(src)); // make sure this did not get `nothing` put here
+        // A caller that checked the cache itself may get here because another thread
+        // filled it since, and still expects `*cache` set.
+        if (cache)
+            *cache = uninferred_ci;
         return (jl_code_info_t*)jl_copy_ast((jl_value_t*)src);
     }
 
@@ -801,6 +804,7 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
     int last_lineno = jl_atomic_load_relaxed(&jl_lineno);
     int last_in = ct->ptls->in_pure_callback;
     size_t last_age = ct->world_age;
+    uint64_t last_fpctrl = jl_fpctrl_enter_default();
 
     JL_TRY {
         ct->ptls->in_pure_callback = 1;
@@ -897,10 +901,12 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
         ct->ptls->in_pure_callback = last_in;
         jl_atomic_store_relaxed(&jl_lineno, last_lineno);
         ct->world_age = last_age;
+        jl_fpctrl_restore(last_fpctrl);
     }
     JL_CATCH {
         ct->ptls->in_pure_callback = last_in;
         jl_atomic_store_relaxed(&jl_lineno, last_lineno);
+        jl_fpctrl_restore(last_fpctrl);
         jl_rethrow();
     }
     JL_GC_POP();
@@ -1092,6 +1098,7 @@ JL_DLLEXPORT jl_method_t *jl_new_method_uninit(jl_module_t *module)
     m->purity.bits = 0;
     m->max_varargs = UINT8_MAX;
     JL_MUTEX_INIT(&m->writelock, "method->writelock");
+    jl_atomic_store_relaxed(&m->interp_sites, NULL);
     return m;
 }
 
@@ -1355,7 +1362,7 @@ JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
                       jl_symbol_name(file),
                       line,
                       jl_symbol_name(((jl_tvar_t*)tv)->name));
-        argtype = jl_new_struct(jl_unionall_type, tv, argtype);
+        argtype = jl_new_unionall((jl_tvar_t*)tv, argtype);
     }
     if (jl_has_free_typevars(argtype)) {
         jl_exceptionf(jl_argumenterror_type,
@@ -1378,7 +1385,7 @@ JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
     m->line = line;
     jl_method_set_source(m, f);
 
-    jl_method_table_insert(mt, m, NULL);
+    jl_method_table_insert(mt, m);
     if (jl_newmeth_tracer)
         jl_call_tracer(jl_newmeth_tracer, (jl_value_t*)m);
     JL_GC_POP();
@@ -1473,6 +1480,23 @@ JL_DLLEXPORT void jl_add_method_root(jl_method_t *m, jl_module_t *mod, jl_value_
         add_root_block(m->root_blocks, modid, jl_array_nrows(m->roots));
     jl_array_ptr_1d_push(m->roots, root);
     JL_GC_POP();
+}
+
+// Whether `root` is among the roots of `m`
+JL_DLLEXPORT int jl_method_has_root(jl_method_t *m, jl_value_t *root)
+{
+    int found = 0;
+    JL_LOCK(&m->writelock); // protect the roots array
+    if (m->roots) {
+        for (size_t i = 0, l = jl_array_nrows(m->roots); i < l; i++) {
+            if (jl_array_ptr_ref(m->roots, i) == root) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    JL_UNLOCK(&m->writelock);
+    return found;
 }
 
 // Add a list of roots with key `modid` to a method

@@ -213,6 +213,15 @@ f26506(x::String) = 5
 # The entry we created above should not have been changed
 @test cache26506.max_world == w26506
 @test fetch(schedule(t26506)) === 3
+
+# A lookup by type finds a cache entry with a kind slot for the egality key
+# `TypeEgal{Int}`, but not for `Type{Int}`, which is not a subtype of `DataType`
+fkindslot(::DataType, ::Int) = 1
+Base.inferencebarrier(fkindslot)(Int, 1)
+let find(tt) = ccall(:jl_mt_find_cache_entry, Ptr{Cvoid}, (Any, Any, UInt), Core.methodtable.cache, tt, Base.get_world_counter())
+    @test find(Tuple{typeof(fkindslot), Core.TypeEgal{Int}, Int}) != C_NULL
+    @test find(Tuple{typeof(fkindslot), Type{Int}, Int}) == C_NULL
+end
 @test g26506(z26506) === 5
 
 # issue #38435
@@ -557,6 +566,20 @@ Base.delete_method(which(AmbiguousDeletion.f, (Any, Int)))
 @test_throws MethodError Base.invoke_in_world(wc_ambiguous, AmbiguousDeletion.f, nothing, 1)
 @test_throws MethodError Base.invoke_in_world(wc_ambiguous, AmbiguousDeletion.g, nothing, 1)
 
+# When a less specific method covers the rest of the caller's signature, the lookup drops
+# both ambiguous methods and the caller's only edge is to that less specific method.
+module AmbiguousDeletionFallback
+abstract type X end; struct N <: X end
+abstract type Y end; struct I <: Y end
+f(x, y) = :fallback
+f(::N, ::Union{I,String}) = 1
+f(::Union{N,Symbol}, ::I) = 2
+g(@nospecialize(a::X), @nospecialize(b::Y)) = f(a, b) isa Symbol
+end
+@test_throws "is ambiguous" AmbiguousDeletionFallback.g(AmbiguousDeletionFallback.N(), AmbiguousDeletionFallback.I())
+Base.delete_method(which(AmbiguousDeletionFallback.f, (Symbol, AmbiguousDeletionFallback.I)))
+@test AmbiguousDeletionFallback.g(AmbiguousDeletionFallback.N(), AmbiguousDeletionFallback.I()) === false
+
 # Generated functions without edges must have min_world = 1.
 # N.B.: If changing this, move this test to precompile and make sure
 # that the specialization survives revalidation.
@@ -595,6 +618,13 @@ else
     @test !Base.invoke_in_world(before_backdate_age, isdefinedglobal, @__MODULE__, :FooBackdated)
 end
 
+# Showing a function from a world prior to its definition should use its backdated
+# binding without warning or erroring
+before_backdate_age = Base.tls_world_age()
+function f_backdated end
+@test Base.invoke_in_world(before_backdate_age, repr, MIME"text/plain"(), f_backdated) ==
+    "f_backdated (generic function with 0 methods)"
+
 # Test that ambiguous binding intersect the using'd binding's world ranges
 module AmbigWorldTest
     using Test
@@ -628,6 +658,19 @@ function f()
 end
 end
 @test_throws ErrorException("importing Random into M57965 conflicts with an existing global") M57965.f()
+
+# ... including when importing a single binding, from a world that predates it (#64555)
+let world = Base.get_world_counter()
+    src = Module(:Src64555)
+    Core.eval(src, :(global x = 1))
+    dst = Module(:Dst64555)
+    @test_nowarn Base.invoke_in_world(world, Core._import, dst, src, :x, :x, false)
+    # re-importing with `import` upgrades the `using` import rather than conflicting with it
+    @test_nowarn Base.invoke_in_world(world, Core._import, dst, src, :x, :x, true)
+    bpart = Base.lookup_binding_partition(Base.get_world_counter(), GlobalRef(dst, :x))
+    @test Base.binding_kind(bpart) == Base.PARTITION_KIND_IMPORTED
+    @test Core.eval(dst, :x) == 1
+end
 
 # issue #59429 - world age semantics with toplevel in macros
 module M59429
@@ -814,4 +857,40 @@ let
     @test_throws MethodError Base.inferencebarrier(ambig_rt_cyccaller)(AmbigCycRTF())
     @test_throws MethodError Base.inferencebarrier(ambig_rt_cyccaller)(AmbigCycRTCplxF64())
     @test Base.inferencebarrier(ambig_rt_cyccaller)(AmbigCycRTOtherC()) === 2
+end
+
+# a keyword method whose function argument is a Vararg still invalidates callers
+# that were compiled against no matching keyword method
+kwvararg_f(x) = 1
+kwvararg_caller() = kwvararg_f(; x=1)
+@test_throws MethodError kwvararg_caller()
+Core.kwcall(::NamedTuple{(:x,)}, ::typeof(kwvararg_f)...) = 2
+@test kwvararg_caller() === 2
+
+# a method on a kind still invalidates callers that were compiled against no
+# matching constructor
+abstract type KindCalleeT end
+struct KindCalleeArg end
+kindcallee_caller() = KindCalleeT(KindCalleeArg(), KindCalleeArg())
+@test_throws MethodError kindcallee_caller()
+(::DataType)(::KindCalleeArg, ::KindCalleeArg) = 2
+@test kindcallee_caller() === 2
+# every type now has this constructor method, so remove it before later test files look at their methods
+Base.delete_method(which(KindCalleeT, Tuple{KindCalleeArg, KindCalleeArg}))
+@test_throws MethodError kindcallee_caller()
+
+# a lookup that drops a pair of ambiguous methods is not valid in an older world
+# that has only one of them
+function ambigpair_f end
+ambigpair_g(x) = ambigpair_f(x, 1)
+ambigpair_f(::Int, ::Signed) = 1
+const wc_ambigpair = get_world_counter()
+ambigpair_f(::Integer, ::Int) = 2
+@test_throws MethodError ambigpair_g(1)
+@test Base.invoke_in_world(wc_ambigpair, ambigpair_g, 1) === 1
+# the lookup made for `invoke` does not compute the ambiguity, but must still
+# report the same range for its (empty) answer
+let (match, worlds) = Core.Compiler._findsup(Tuple{typeof(ambigpair_f), Int, Int}, nothing, get_world_counter())
+    @test match === nothing
+    @test worlds.min_world > wc_ambigpair
 end

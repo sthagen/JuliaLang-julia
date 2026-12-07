@@ -3,6 +3,8 @@
 #ifndef JL_JLOPTIONS_H
 #define JL_JLOPTIONS_H
 
+#include <stdint.h>
+
 // NOTE: This struct needs to be kept in sync with JLOptions type in base/options.jl
 
 typedef struct {
@@ -78,6 +80,7 @@ typedef struct {
     int8_t target_sanitize_memory;
     int8_t target_sanitize_thread;
     int8_t target_sanitize_address;
+    const char *coverage_exclude;
 } jl_options_t;
 
 #endif

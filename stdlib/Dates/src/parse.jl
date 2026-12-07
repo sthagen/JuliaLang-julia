@@ -7,7 +7,7 @@ _directives(::Type{DateFormat{S,T}}) where {S,T} = T.parameters
 character_codes(df::Type{DateFormat{S,T}}) where {S,T} = character_codes(_directives(df))
 function character_codes(directives::Core.SimpleVector)
     letters = sizehint!(Char[], length(directives))
-    for (i, directive) in enumerate(directives)
+    for directive in directives
         if directive <: DatePart
             letter = first(directive.parameters)
             push!(letters, letter)
@@ -80,6 +80,10 @@ If successful, return a 3-element tuple `(values, pos, num_parsed)`:
         end
     end
 
+    # The error message prints the directive that failed. Each one is printed at its own
+    # type: indexing the mixed-type tuple at a runtime position would need dynamic dispatch.
+    directive_strings = Expr(:tuple, (:(string(directives[$i])) for i in 1:length(directives))...)
+
     return quote
         directives = df.tokens
         locale::DateLocale = df.locale
@@ -100,7 +104,7 @@ If successful, return a 3-element tuple `(values, pos, num_parsed)`:
             if directive_index > length(directives)
                 throw(ArgumentError("Found extra characters at the end of date time string"))
             else
-                d = directives[directive_index]
+                d = $directive_strings[directive_index]
                 throw(ArgumentError("Unable to parse date time. Expected directive $d at char $pos"))
             end
         end
@@ -212,7 +216,7 @@ end
     end
 end
 
-@inline function tryparsenext_word(str::AbstractString, i, len, locale, maxchars=0)
+@inline function tryparsenext_word(str::AbstractString, i, len, _locale, maxchars=0)
     word_start, word_end = i, 0
     max_pos = maxchars <= 0 ? len : min(len, nextind(str, i, maxchars-1))
     @inbounds while i <= max_pos
@@ -231,7 +235,7 @@ end
     end
 end
 
-function Base.parse(::Type{DateTime}, s::AbstractString, df::typeof(ISODateTimeFormat))
+function Base.parse(::Type{DateTime}, s::AbstractString, ::typeof(ISODateTimeFormat))
     i, end_pos = firstindex(s), lastindex(s)
     i > end_pos && throw(ArgumentError("Cannot parse an empty string as a DateTime"))
 
@@ -326,7 +330,7 @@ function Base.parse(::Type{T}, str::AbstractString, df::DateFormat=default_forma
     pos > len && throw(ArgumentError("Cannot parse an empty string as a Date or Time"))
     val = tryparsenext_internal(T, str, pos, len, df, true)
     @assert val !== nothing
-    values, endpos = val
+    values, _endpos = val
     return T(values...)::T
 end
 
@@ -335,7 +339,7 @@ function Base.tryparse(::Type{T}, str::AbstractString, df::DateFormat=default_fo
     pos > len && return nothing
     res = tryparsenext_internal(T, str, pos, len, df, false)
     res === nothing && return nothing
-    values, endpos = res
+    values, _endpos = res
     if validargs(T, values...) === nothing
         # TODO: validargs gets called twice, since it's called again in the T constructor
         return T(values...)::T

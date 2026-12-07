@@ -321,7 +321,7 @@ end
     end
 end
 
-@test_throws ErrorException("syntax: local variable name \"x\" conflicts with an argument") f30284(1)
+@test_throws "syntax: local variable name `x` conflicts with an existing argument" f30284(1)
 
 # issue #33243
 @generated function f33243()
@@ -347,7 +347,7 @@ let tup = g_vararg_generated()
     # the test only works if there is an unused that matches the position of
     # the inferencebarrier argument above (N.B. the generator function itself
     # shifts everything over by 1)
-    @test_broken only(code_lowered(only(methods(f_vararg_generated)).generator.gen)).slotflags[5] == 0x00
+    @test only(code_lowered(only(methods(f_vararg_generated)).generator.gen)).slotflags[5] == 0x00
 end
 
 # respect a given linetable in code generation
@@ -426,6 +426,15 @@ let mi = only(methods(doit54916)).specializations
         ci = ci.next
     end
     @test found
+    # `jl_code_for_staged` returns the cached CodeInstance through its `cache` argument
+    # also when it finds one, not only when it runs the generator: the interpreter relies
+    # on this when another thread fills the cache after the interpreter last looked.
+    world = Base.get_world_counter()
+    cache_ci = Ref{Core.CodeInstance}()
+    src = GC.@preserve cache_ci ccall(:jl_code_for_staged, Ref{Core.CodeInfo},
+        (Any, UInt, Ptr{Core.CodeInstance}), mi, world, pointer_from_objref(cache_ci))
+    @test src isa Core.CodeInfo
+    @test isassigned(cache_ci) && cache_ci[] === ci
 end
 
 # Test that writing a bad cassette-style pass gives the expected error (#49715)
@@ -486,6 +495,21 @@ end
 @test mt_edge_caller() == 1
 mt_edge_target(::String) = 2
 @test mt_edge_caller() == 2
+
+# Older packages (e.g. Zygote 0.6) attach edges as a `Vector{MethodInstance}`.
+typed_edge_target(x) = x + 1
+function typed_edge_generator(world::UInt, source::Method, _, _)
+    ci = generate_lambda_ex(world, source, (:typed_edge_caller, :x), (), :(return typed_edge_target(x)))
+    ci.edges = Core.MethodInstance[Base.method_instance(typed_edge_target, Tuple{Int}; world)]
+    return ci
+end
+@eval function typed_edge_caller(x)
+    $(Expr(:meta, :generated, typed_edge_generator))
+    $(Expr(:meta, :generated_only))
+end
+@test typed_edge_caller(1) == 2
+typed_edge_target(x::Int) = x + 2
+@test typed_edge_caller(1) == 3
 
 # Test the module resolution scope of generated methods that are type constructors
 module GeneratedScope57417

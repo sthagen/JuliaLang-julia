@@ -21,15 +21,12 @@
 #include <llvm/ExecutionEngine/JITEventListener.h>
 
 #include <llvm/Passes/PassBuilder.h>
-#if JL_LLVM_VERSION >= 220000
 #  include <llvm/Plugins/PassPlugin.h>
-#else
-#  include <llvm/Passes/PassPlugin.h>
-#endif
 #include <llvm/Passes/StandardInstrumentations.h>
 
 #include <llvm/Target/TargetMachine.h>
 #include "julia_assert.h"
+#include <atomic>
 #include "julia.h"
 #include "julia_internal.h"
 #include "platform.h"
@@ -83,6 +80,15 @@ DEFINE_SIMPLE_CONVERSION_FUNCTIONS(orc::ThreadSafeModule, LLVMOrcThreadSafeModul
 void addTargetPasses(legacy::PassManagerBase *PM, const Triple &triple, TargetIRAnalysis analysis) JL_NOTSAFEPOINT;
 GlobalVariable *jl_emit_RTLD_DEFAULT_var(Module *M) JL_NOTSAFEPOINT;
 DataLayout jl_create_datalayout(TargetMachine &TM) JL_NOTSAFEPOINT;
+
+// RAII scope for running in the architectural default fp environment.
+struct jl_fpctrl_default_scope {
+    uint64_t saved;
+    jl_fpctrl_default_scope() JL_NOTSAFEPOINT : saved(jl_fpctrl_enter_default()) {}
+    ~jl_fpctrl_default_scope() JL_NOTSAFEPOINT { jl_fpctrl_restore(saved); }
+    jl_fpctrl_default_scope(const jl_fpctrl_default_scope&) = delete;
+    jl_fpctrl_default_scope &operator=(const jl_fpctrl_default_scope&) = delete;
+};
 
 struct OptimizationOptions {
     bool lower_intrinsics;
@@ -310,7 +316,7 @@ struct jl_codegen_call_target_t {
     // neither = unused
 };
 
-// reification of a call to jl_jit_abi_convert, so that it isn't necessary to parse the Modules to recover this info
+// reification of a call to jl_jit_abi_converter, so that it isn't necessary to parse the Modules to recover this info
 struct cfunc_decl_t {
     jl_abi_t abi;
     llvm::GlobalVariable *cfuncdata;
@@ -356,6 +362,8 @@ struct jl_linker_info_t {
         call_targets;
     DenseMap<void *, orc::SymbolStringPtr> global_targets;
     DenseMap<_Atomic(uint64_t) *, orc::SymbolStringPtr> coverage_counters;
+    // The GOT entries of the trampolines for deferred calls, with the callee and API each is for
+    SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, orc::SymbolStringPtr>, 0> deferred_gots;
 };
 
 struct jl_emitted_output_t {
@@ -410,6 +418,9 @@ public:
     std::map<void*, GlobalVariable*> global_targets;
     // Module-local coverage counter globals, keyed by their runtime slots.
     DenseMap<_Atomic(uint64_t) *, GlobalVariable*> coverage_counters;
+    // The GOT entries of the trampolines for deferred calls (see emitDeferredStub), with the
+    // callee and API each is for.
+    SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, GlobalVariable *>, 0> deferred_gots;
     // Imaging-mode coverage counter globals keyed by (interned filename, line),
     // and whether the location is user code. Insertion-ordered so the emitted
     // image coverage table is reproducible.
@@ -489,11 +500,6 @@ enum CompilationPolicy {
     Extern = 1,
 };
 
-Function *jl_cfunction_object(jl_value_t *f, jl_value_t *rt, jl_tupletype_t *argt,
-    jl_codegen_output_t &out);
-
-extern "C" JL_DLLEXPORT_CODEGEN
-void *jl_jit_abi_convert(jl_task_t *ct, jl_abi_t from_abi, _Atomic(void*) *fptr, _Atomic(size_t) *last_world, void *data);
 std::string emit_abi_dispatcher(jl_codegen_output_t &out, jl_abi_t from_abi, jl_code_instance_t *codeinst, Value *invoke) JL_CANSAFEPOINT;
 std::string emit_abi_converter(jl_codegen_output_t &out, jl_abi_t from_abi, jl_code_instance_t *codeinst, Value *target, bool target_specsig) JL_CANSAFEPOINT;
 std::string emit_abi_constreturn(jl_codegen_output_t &out, jl_abi_t from_abi, jl_value_t *rettype_const) JL_CANSAFEPOINT;
@@ -517,6 +523,7 @@ jl_returninfo_t get_specsig_function(jl_codegen_output_t &ctx, Module *M, Value 
                                      unsigned nreq = 0) JL_CANSAFEPOINT;
 
 void add_named_global(StringRef name, void *addr) JL_NOTSAFEPOINT;
+void add_shared_named_global(StringRef name, void *addr) JL_NOTSAFEPOINT;
 
 Constant *literal_pointer_val_slot(jl_codegen_output_t &out, jl_value_t *p) JL_CANSAFEPOINT;
 
@@ -600,6 +607,7 @@ struct JITObjectInfo {
     StringMap<uint64_t> SectionLoadAddresses;
     std::unique_ptr<jl_linker_info_t> LinkerInfo;
     SmallVector<std::pair<_Atomic(uint64_t) *, jitlink::Symbol *>, 0> CoverageCounters;
+    SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, jitlink::Symbol *>, 0> DeferredGOTs;
 };
 
 class JLDebuginfoPlugin : public orc::ObjectLinkingLayer::Plugin {
@@ -640,11 +648,7 @@ private:
     template <typename AnyT>
     static void verifyResource(AnyT &resource) JL_NOTSAFEPOINT { }
     static void verifyResource(orc::ThreadSafeContext &context) JL_NOTSAFEPOINT {
-#if JL_LLVM_VERSION < 210000
-        assert(context.getContext());
-#else
         context.withContextDo([](LLVMContext *ctx) { assert(ctx); });
-#endif
     }
 public:
     typedef orc::ObjectLinkingLayer ObjLayerT;
@@ -779,6 +783,7 @@ public:
 
     orc::SymbolStringPtr mangle(StringRef Name) JL_NOTSAFEPOINT;
     void addGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
+    void addSharedGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
     void addOutput(jl_emitted_output_t O) JL_NOTSAFEPOINT;
 
     // Methods mainly for the C API
@@ -800,6 +805,12 @@ public:
     // entries in CISymbols, to prevent invokes to a new CodeInstance with the
     // same address from being linked to old symbol.
     void unregisterCI(jl_code_instance_t *CI) JL_NOTSAFEPOINT;
+    // Point the trampolines for calls to CI made before it had code (see linkCallTarget)
+    // at its code, once CI or an equivalent CodeInstance has some with their API.
+    void linkDeferredStubs(jl_code_instance_t *CI) JL_NOTSAFEPOINT;
+    // Add the GOT entry of a trampoline for calls to CI with API, once linked, for
+    // linkDeferredStubs to point at CI's code.
+    void addDeferredStub(jl_code_instance_t *CI, jl_invoke_api_t API, std::atomic<void *> *GOT) JL_NOTSAFEPOINT;
 
     orc::ThreadSafeContext makeContext() JL_NOTSAFEPOINT;
     const DataLayout& getDataLayout() const JL_NOTSAFEPOINT;
@@ -831,6 +842,12 @@ public:
     }
     int objCacheKVEnabled() JL_CANSAFEPOINT_ENTER_LEAVE {
         return OCache.kvEnabled();
+    }
+    int64_t objCachePrune(int64_t Cutoff) JL_CANSAFEPOINT_ENTER_LEAVE {
+        return OCache.prune(Cutoff);
+    }
+    std::string objCacheCompact(const char *Dir) JL_CANSAFEPOINT_ENTER_LEAVE {
+        return OCache.compact(Dir);
     }
 
     jl_locked_stream &get_dump_emitted_mi_name_stream() JL_NOTSAFEPOINT {
@@ -911,6 +928,12 @@ private:
     // CodeInstance is eligible for garbage collection, it must be removed from
     // this map first, with unregisterCI.
     CISymbolMap CISymbols;
+    // The GOT entries of the trampolines for calls to CodeInstances that had no code yet, not
+    // yet pointed at their code, by the CodeInstance they call, with their API. Protected by
+    // DeferredStubsMutex, which may be taken while holding LinkerMutex but not the other
+    // way around.
+    std::mutex DeferredStubsMutex;
+    DenseMap<jl_code_instance_t *, SmallVector<std::pair<std::atomic<void *> *, jl_invoke_api_t>, 1>> DeferredStubs;
     jl_name_counter_t Names;
 
     std::unique_ptr<DLSymOptimizer> DLSymOpt;
@@ -984,14 +1007,10 @@ static inline const char *jl_symbol_prefix(jl_symbol_prefix_t type,
 // NewPM
 #include "passes.h"
 
-#if JL_LLVM_VERSION >= 180000
 CodeGenOptLevel CodeGenOptLevelFor(int optlevel) JL_NOTSAFEPOINT;
-#else
-CodeGenOpt::Level CodeGenOptLevelFor(int optlevel) JL_NOTSAFEPOINT;
-#endif
 
 void jl_jit_add_bytes(size_t bytes) JL_NOTSAFEPOINT;
 
 void jl_register_jit_object(const object::ObjectFile &Object,
                             std::function<uint64_t(const StringRef &)> getLoadAddress,
-                            const jl_linker_info_t &Info) JL_CANSAFEPOINT_ENTER_LEAVE;
+                            const jl_linker_info_t &Info) JL_NOTSAFEPOINT;

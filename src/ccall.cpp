@@ -80,8 +80,7 @@ static bool runtime_sym_gvs(jl_codectx_t &ctx, const native_sym_arg_t &symarg,
     // If f_name isn't constant or f_lib_expr is present but f_lib is not,
     // emit a local cache for sym, but do not cache lib
     if (!((f_lib || symarg.f_lib_expr == NULL) && f_name)) {
-        std::string name = "dynccall_";
-        name += std::to_string(jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1));
+        std::string name = ctx.emission_context.make_name("dynccall_");
         Module *M = jl_Module;
         auto T_pvoidfunc = getPointerTy(M->getContext());
         lib = nullptr;
@@ -112,14 +111,12 @@ static bool runtime_sym_gvs(jl_codectx_t &ctx, const native_sym_arg_t &symarg,
         symMap = &ctx.emission_context.symMapDefault;
     }
     else {
-        std::string name = "ccalllib_";
-        name += llvm::sys::path::filename(f_lib);
-        name += std::to_string(jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1));
+        std::string name = ctx.emission_context.make_name("ccalllib_", llvm::sys::path::filename(f_lib));
         runtime_lib = true;
         auto &libgv = ctx.emission_context.libMapGV[f_lib];
         if (libgv.first == NULL) {
             libptrgv = new GlobalVariable(*M, getPointerTy(M->getContext()), false,
-                                          GlobalVariable::ExternalLinkage,
+                                          ctx.emission_context.imaging_mode ? GlobalVariable::ExternalLinkage : GlobalVariable::InternalLinkage,
                                           Constant::getNullValue(getPointerTy(M->getContext())), name);
             libgv.first = libptrgv;
         }
@@ -131,13 +128,10 @@ static bool runtime_sym_gvs(jl_codectx_t &ctx, const native_sym_arg_t &symarg,
 
     GlobalVariable *&llvmgv = (*symMap)[f_name];
     if (llvmgv == NULL) {
-        std::string name = "ccall_";
-        name += f_name;
-        name += "_";
-        name += std::to_string(jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1));
+        std::string name = ctx.emission_context.make_name("ccall_", f_name);
         auto T_pvoidfunc = getPointerTy(M->getContext());
         llvmgv = new GlobalVariable(*M, T_pvoidfunc, false,
-                                    GlobalVariable::ExternalLinkage,
+                                    ctx.emission_context.imaging_mode ? GlobalVariable::ExternalLinkage : GlobalVariable::InternalLinkage,
                                     Constant::getNullValue(T_pvoidfunc), name);
     }
 
@@ -273,18 +267,19 @@ static GlobalVariable *emit_plt_thunk(
     }
     std::string fname;
     if (symarg.f_name)
-        raw_string_ostream(fname) << "jlplt_" << symarg.f_name << "_" << jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1);
+        fname = ctx.emission_context.make_name("jlplt_", symarg.f_name);
     else
-        raw_string_ostream(fname) << "jldynplt_" << jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1);
+        fname = ctx.emission_context.make_name("jldynplt_");
     Function *plt = Function::Create(functype,
                                      GlobalVariable::PrivateLinkage,
                                      fname, M);
     plt->setAttributes(attrs);
+    jl_init_function(plt, ctx.emission_context);
     if (cc != CallingConv::C)
         plt->setCallingConv(cc);
     auto T_pvoidfunc = getPointerTy(M->getContext());
     GlobalVariable *got = new GlobalVariable(*M, T_pvoidfunc, false,
-                                             shared ? GlobalVariable::ExternalLinkage : GlobalVariable::PrivateLinkage,
+                                             (shared && ctx.emission_context.imaging_mode) ? GlobalVariable::ExternalLinkage : GlobalVariable::PrivateLinkage,
                                              plt,
                                              fname + "_got");
     if (shared) {
@@ -312,7 +307,7 @@ static GlobalVariable *emit_plt_thunk(
     // NoReturn function can trigger LLVM verifier error when declared as
     // MustTail since other passes might replace the `ret` with
     // `unreachable` (LLVM should probably accept `unreachable`).
-    if (hasFnAttr(attrs, Attribute::NoReturn)) {
+    if (attrs.hasFnAttr(Attribute::NoReturn)) {
         irbuilder.CreateUnreachable();
     }
     else {
@@ -467,7 +462,7 @@ static Value *llvm_type_rewrite(
         return v;
 
     if (from_type == getVoidTy(ctx.builder.getContext()) || isa<UndefValue>(v))
-        return UndefValue::get(target_type); // convert undef (unreachable) -> undef (target_type)
+        return PoisonValue::get(target_type); // convert undef (unreachable) -> poison (target_type)
 
     assert(from_type->isPointerTy() == target_type->isPointerTy()); // expect that all ABIs consider all pointers to be equivalent
     if (target_type->isPointerTy())
@@ -522,7 +517,7 @@ static Value *runtime_apply_type_env(jl_codectx_t &ctx, jl_value_t *ty) JL_CANSA
         emit_ptrgep(ctx, maybe_decay_tracked(ctx, ctx.spvals_ptr), sizeof(jl_svec_t))
     };
     auto call = ctx.builder.CreateCall(prepare_call(jlapplytype_func), ArrayRef<Value*>(args));
-    addRetAttr(call, Attribute::getWithAlignment(ctx.builder.getContext(), Align(16)));
+    call->addRetAttr(Attribute::getWithAlignment(ctx.builder.getContext(), Align(16)));
     return call;
 }
 
@@ -722,7 +717,12 @@ static void interpret_foreignsymbol(jl_codectx_t &ctx, native_sym_arg_t &out, jl
         void *symaddr;
         std::string iname("i");
         iname += out.f_name;
-        if (jl_dlsym(jl_libjulia_internal_handle, iname.c_str(), &symaddr, 0, 0)) {
+        // Only the runtime's exported jl_ functions have an i-prefixed name (see
+        // jl_internal_funcs.inc). Not looking for one otherwise keeps the failed lookup's
+        // dlerror out of compiles of calls to anything else (such as libc's): glibc formats
+        // its message reading the environment, which another thread may be changing.
+        if (strncmp(out.f_name, "jl_", 3) == 0 &&
+            jl_dlsym(jl_libjulia_internal_handle, iname.c_str(), &symaddr, 0, 0)) {
             out.f_lib = JL_LIBJULIA_INTERNAL_DL_LIBNAME;
             out.f_name = jl_symbol_name(jl_symbol(iname.c_str()));
         }
@@ -911,9 +911,7 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
     // Make sure to find a unique name
     std::string ir_name;
     while (true) {
-        raw_string_ostream(ir_name)
-            << (ctx.f->getName().str()) << "u"
-            << jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1);
+        ir_name = ctx.emission_context.make_name(ctx.f->getName().str() + "u");
         if (jl_Module->getFunction(ir_name) == NULL)
             break;
     }
@@ -1258,8 +1256,7 @@ public:
             jl_cgval_t *argv,
             SmallVectorImpl<Value*> &gc_uses,
             bool static_rt,
-            const jl_cgval_t *cancel_guard, // NULL, or (fn, state)
-            bool reset_safe_call) const JL_CANSAFEPOINT;
+            const jl_cgval_t *cancel_guard) const JL_CANSAFEPOINT; // NULL, or (fn, state)
 
 private:
 std::string generate_func_sig(const char *fname) JL_CANSAFEPOINT
@@ -1548,7 +1545,6 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
     jl_sym_t *cc_sym = NULL;
     bool gc_safe = false;
     bool cancel_guard = false;
-    bool reset_safe_call = false;
     if (jl_is_symbol(jlcc)) {
         cc_sym = (jl_sym_t*)jlcc;
     }
@@ -1557,8 +1553,6 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         gc_safe = jl_unbox_bool(jl_get_nth_field_checked(jlcc, 2));
         if (jl_nfields(jlcc) > 3)
             cancel_guard = jl_unbox_bool(jl_get_nth_field_checked(jlcc, 3));
-        if (jl_nfields(jlcc) > 4)
-            reset_safe_call = jl_unbox_bool(jl_get_nth_field_checked(jlcc, 4));
     }
     assert(jl_is_symbol(cc_sym));
     native_sym_arg_t symarg = {};
@@ -1613,7 +1607,8 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         if (jl_is_long(argi_root))
             continue;
         jl_cgval_t arg_root = emit_expr(ctx, argi_root);
-        gc_uses.append(get_gc_roots_for(ctx, arg_root));
+        // the callee only sees copies of the arguments (see julia_to_native), never this storage
+        gc_uses.append(get_gc_roots_for(ctx, arg_root, /*storage_used*/false));
     }
 
     // Peel the cancellation-guard operands (handler_fn, state) prepended
@@ -1764,6 +1759,15 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
             ctx.builder.CreateCall(wait_inst);
             JL_GC_POP();
             return ghostValue(ctx, jl_nothing_type);
+        } else if (ctx.emission_context.TargetTriple.isRISCV64()) {
+            if (is_libjulia_func(jl_cpu_pause)) {
+                auto pauseinst = InlineAsm::get(FunctionType::get(getVoidTy(ctx.builder.getContext()), false),
+                                                ".insn i 0x0F, 0, x0, x0, 0x010", "~{memory}", true);
+                ctx.builder.CreateCall(pauseinst);
+            }
+            // jl_cpu_suspend has no RISC-V equivalent and stays a no-op
+            JL_GC_POP();
+            return ghostValue(ctx, jl_nothing_type);
         } else {
             JL_GC_POP();
             return ghostValue(ctx, jl_nothing_type);
@@ -1874,7 +1878,7 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
             ConstantInt::get(in_pure_callback->getType(), 0));
 
         Value *world_counter = emit_world_counter_load(ctx);
-        Value *ret = ctx.builder.CreateSelect(cond, world_counter, ConstantInt::get(ctx.types().T_size, ~(size_t)0));
+        Value *ret = ctx.builder.CreateSelect(cond, world_counter, Constant::getAllOnesValue(ctx.types().T_size));
         return mark_or_box_ccall_result(ctx, ret, retboxed, rt, unionall, static_rt);
     }
     else if (is_libjulia_func(jl_gc_disable_finalizers_internal)
@@ -2101,8 +2105,7 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
             argv.data(),
             gc_uses,
             static_rt,
-            cancel_guard ? cancel_guard_args.data() : NULL,
-            reset_safe_call);
+            cancel_guard ? cancel_guard_args.data() : NULL);
     JL_GC_POP();
     return retval;
 }
@@ -2115,8 +2118,7 @@ jl_cgval_t function_sig_t::emit_a_ccall(
         jl_cgval_t *argv,
         SmallVectorImpl<Value*> &gc_uses,
         bool static_rt,
-        const jl_cgval_t *cancel_guard,
-        bool reset_safe_call) const
+        const jl_cgval_t *cancel_guard) const
 {
     ++EmittedCCalls;
     if (!err_msg.empty()) {
@@ -2233,11 +2235,7 @@ jl_cgval_t function_sig_t::emit_a_ccall(
             }
             else if (f_name.starts_with("llvm.")) {
                 // compute and verify auto-mangling for intrinsic name
-#if JL_LLVM_VERSION >= 200000
                 auto ID = Intrinsic::lookupIntrinsicID(f_name);
-#else
-                auto ID = Function::lookupIntrinsicID(f_name);
-#endif
                 std::string foreign_msg;
                 if (is_foreign_target_intrinsic(ctx, ID, f_name, foreign_msg)) {
                     emit_error(ctx, foreign_msg);
@@ -2247,23 +2245,9 @@ jl_cgval_t function_sig_t::emit_a_ccall(
                     // Accumulate an array of overloaded types for the given intrinsic
                     // and compute the new name mangling schema
                     SmallVector<Type*, 4> overloadTys;
-#if JL_LLVM_VERSION >= 230000
                     if (Intrinsic::isSignatureValid(ID, functype, overloadTys)) {
                         {
-#else
-                    SmallVector<Intrinsic::IITDescriptor, 8> Table;
-                    getIntrinsicInfoTableEntries(ID, Table);
-                    ArrayRef<Intrinsic::IITDescriptor> TableRef = Table;
-                    auto res = Intrinsic::matchIntrinsicSignature(functype, TableRef, overloadTys);
-                    if (res == Intrinsic::MatchIntrinsicTypes_Match) {
-                        bool matchvararg = !Intrinsic::matchIntrinsicVarArg(functype->isVarArg(), TableRef);
-                        if (matchvararg) {
-#endif
-#if JL_LLVM_VERSION >= 200000
                             Function *intrinsic = Intrinsic::getOrInsertDeclaration(jl_Module, ID, overloadTys);
-#else
-                            Function *intrinsic = Intrinsic::getDeclaration(jl_Module, ID, overloadTys);
-#endif
                             assert(intrinsic->getFunctionType() == functype);
                             if (intrinsic->getName() == f_name || Intrinsic::getBaseName(ID) == f_name)
                                 llvmf = intrinsic;
@@ -2309,20 +2293,13 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     // delivered while the call runs invokes fn(state, sev) on this thread
     // (see the usr2_handler request-5 dispatch in signals-unix.c), instead
     // of waiting for the next cancellation point. The handler slot is
-    // separate from (and may be active at the same time as) a compiled
-    // reset region's task->reset_ctx, and takes delivery priority while
-    // published.
+    // separate from a compiled reset region's task->reset_ctx (which the
+    // cancellation-lowering pass clears before this call, as before any
+    // other foreign call) and takes delivery priority while published.
     Value *guard_ctx_ptr = NULL;
     Value *guard_null = NULL;
-    MDNode *reset_safe_md = NULL;
     if (cancel_guard) {
         Type *T_size = ctx.types().T_size;
-        // The guard stores are bookkeeping of the cancellation machinery
-        // itself: mark them reset_safe so the cancellation-lowering pass
-        // does not treat them as points that tear down an enclosing reset
-        // region (they may sit between a cancellation point and a
-        // reset-safe foreign call the region is meant to span).
-        reset_safe_md = MDNode::get(ctx.builder.getContext(), {});
         // No lifetime markers: the buffer is observed asynchronously (by
         // the signal-delivery path) while published, not only at its
         // direct uses.
@@ -2345,7 +2322,6 @@ jl_cgval_t function_sig_t::emit_a_ccall(
                 emit_ptrgep(ctx, guard_buf, slot * sizeof(void*));
             StoreInst *st = ctx.builder.CreateAlignedStore(v, p, Align(sizeof(void*)));
             st->setOrdering(AtomicOrdering::Monotonic);
-            st->setMetadata("julia.reset_safe", reset_safe_md);
         };
         store_slot(fnv, 0);
         store_slot(statev, 1);
@@ -2360,7 +2336,6 @@ jl_cgval_t function_sig_t::emit_a_ccall(
         guard_ctx_ptr = emit_ptrgep(ctx, task, offsetof(jl_task_t, cancel_handler_ctx), "cancel_handler_ctx_ptr");
         StoreInst *pub = ctx.builder.CreateAlignedStore(guard_buf, guard_ctx_ptr, ctx.types().alignof_ptr);
         pub->setOrdering(AtomicOrdering::Release);
-        pub->setMetadata("julia.reset_safe", reset_safe_md);
         guard_null = ConstantPointerNull::get(cast<PointerType>(guard_buf->getType()));
     }
 
@@ -2376,18 +2351,12 @@ jl_cgval_t function_sig_t::emit_a_ccall(
             bundles);
     ((CallInst*)ret)->setAttributes(attributes);
 
-    if (reset_safe_call) {
-        // A reset_safe annotation is just propagated to the LLVM pass
-        ret->setMetadata("julia.reset_safe", MDNode::get(ctx.builder.getContext(), {}));
-    }
-
     if (cancel_guard) {
-        // Unpublish the handler slot. N.B.: The cancellation LLVM pass does not know or care about the
-        // handler at all (although it must know that this store doesn't invalidate the
-        // reset region).
+        // Unpublish the handler slot. (The cancellation LLVM pass does not
+        // know or care about the handler: this store is an ordinary unsafe
+        // point to it, like the call itself.)
         StoreInst *unpub = ctx.builder.CreateAlignedStore(guard_null, guard_ctx_ptr, ctx.types().alignof_ptr);
         unpub->setOrdering(AtomicOrdering::Release);
-        unpub->setMetadata("julia.reset_safe", reset_safe_md);
     }
 
     if (cc != CallingConv::C)
@@ -2446,7 +2415,10 @@ jl_cgval_t function_sig_t::emit_a_ccall(
                 const DataLayout &DL = ctx.builder.GetInsertBlock()->getModule()->getDataLayout();
                 auto resultTy = result->getType();
                 size_t rtsz = jl_datatype_size(rt);
-                if (DL.getTypeStoreSize(resultTy) > rtsz) {
+                if (rtsz == 0) {
+                    // a field-less type returns `void`, so there is nothing to copy
+                }
+                else if (DL.getTypeStoreSize(resultTy) > rtsz) {
                     // ARM and AArch64 can use a LLVM type larger than the julia type.
                     // When this happens, cast through memory.
                     auto slot = emit_static_alloca(ctx, resultTy, boxalign);

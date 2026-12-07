@@ -37,6 +37,7 @@ STATISTIC(Emitted_fptrunc, "Number of fptrunc calls emitted");
 STATISTIC(Emitted_fpext, "Number of fpext calls emitted");
 STATISTIC(Emitted_not_int, "Number of not_int calls emitted");
 STATISTIC(Emitted_have_fma, "Number of have_fma calls emitted");
+STATISTIC(Emitted_cpu_supports, "Number of cpu_supports calls emitted");
 STATISTIC(EmittedUntypedIntrinsics, "Number of untyped intrinsics emitted");
 
 using namespace JL_I;
@@ -119,11 +120,7 @@ const auto &float_func() {
 extern "C" JL_DLLEXPORT_CODEGEN
 uint32_t jl_get_LLVM_VERSION_impl(void)
 {
-    return 10000 * LLVM_VERSION_MAJOR + 100 * LLVM_VERSION_MINOR
-#ifdef LLVM_VERSION_PATCH
-        + LLVM_VERSION_PATCH
-#endif
-        ;
+    return 10000 * LLVM_VERSION_MAJOR + 100 * LLVM_VERSION_MINOR + LLVM_VERSION_PATCH;
 }
 
 /*
@@ -200,7 +197,7 @@ static Constant *julia_const_to_llvm(jl_codectx_t &ctx, const void *ptr, jl_data
         bt = (jl_datatype_t*)jl_tparam0(bt);
 
     if (type_is_ghost(lt))
-        return UndefValue::get(lt);
+        return PoisonValue::get(lt);
 
     if (lt->isFloatTy()) {
         uint32_t data32 = *(const uint32_t*)ptr;
@@ -332,7 +329,7 @@ static Constant *undef_value_for_type(Type *T) {
         // make sure gc pointers (including ptr_phi of union-split) are initialized to NULL
         undef = Constant::getNullValue(T);
     else
-        undef = UndefValue::get(T);
+        undef = PoisonValue::get(T);
     return undef;
 }
 
@@ -438,7 +435,7 @@ static Value *emit_unboxed_coercion(jl_codectx_t &ctx, Type *to, Value *unboxed)
     if (ty->isVoidTy() || DL.getTypeSizeInBits(ty) != DL.getTypeSizeInBits(to)) {
         // this can happen in dead code
         CreateTrap(ctx.builder);
-        return UndefValue::get(to);
+        return PoisonValue::get(to);
     }
     else if (!ty->isIntOrPtrTy() && !ty->isFloatingPointTy()) {
         assert(DL.getTypeSizeInBits(ty) == DL.getTypeSizeInBits(to));
@@ -480,7 +477,7 @@ static Value *emit_unbox(jl_codectx_t &ctx, Type *to, const jl_cgval_t &x, Maybe
             return nullptr;
         }
         CreateTrap(ctx.builder);
-        return UndefValue::get(to); // type mismatch error
+        return PoisonValue::get(to); // type mismatch error
     }
 
     Constant *c = x.constant ? julia_const_to_llvm(ctx, x.constant) : nullptr;
@@ -658,11 +655,16 @@ static jl_cgval_t generic_bitcast(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
         } else if (vxt->isIntegerTy(1) && llvmt->isIntegerTy(8)) {
             vx = ctx.builder.CreateZExt(vx, llvmt);
         } else if (vxt->isPointerTy() && !llvmt->isPointerTy()) {
-            vx = ctx.builder.CreatePtrToInt(vx, llvmt);
+            Type *int_t = llvmt->isIntegerTy() ? llvmt : Type::getIntNTy(ctx.builder.getContext(), nbits);
+            vx = ctx.builder.CreatePtrToInt(vx, int_t);
+            if (vx->getType() != llvmt)
+                vx = emit_bitcast(ctx, vx, llvmt);
             if (isa<Instruction>(vx) && !vx->hasName())
                 // CreatePtrToInt may undo an IntToPtr
                 setName(ctx.emission_context, vx, "bitcast_coercion");
         } else if (!vxt->isPointerTy() && llvmt->isPointerTy()) {
+            if (!vxt->isIntegerTy())
+                vx = emit_bitcast(ctx, vx, Type::getIntNTy(ctx.builder.getContext(), nbits));
             vx = emit_inttoptr(ctx, vx, llvmt);
             if (isa<Instruction>(vx) && !vx->hasName())
                 // emit_inttoptr may undo an PtrToInt
@@ -896,7 +898,8 @@ static jl_cgval_t emit_pointerref(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
             Value *thePtr = emit_unbox(ctx, PointerType::getUnqual(ptrty->getContext()), e);
             thePtr = ctx.builder.CreateInBoundsGEP(ptrty, thePtr, im1);
             auto load = typed_load(ctx, thePtr, nullptr, ety, ctx.alias().data, nullptr, isboxed, AtomicOrdering::NotAtomic, false, align_nb);
-            setName(ctx.emission_context, load.V, "pointerref");
+            if (load.V) // null when ety has no bits beside its inline_roots
+                setName(ctx.emission_context, load.V, "pointerref");
             return load;
         }
         else {
@@ -1219,21 +1222,27 @@ static Value *emit_checked_srem_int(jl_codectx_t &ctx, Value *x, Value *den) JL_
     raise_exception_unless(ctx,
             ndivby0,
             literal_pointer_val(ctx, jl_diverror_exception));
-    BasicBlock *m1BB = BasicBlock::Create(ctx.builder.getContext(), "minus1", ctx.f);
+    // For a nonzero divisor, `srem` is undefined only for `typemin % -1`, which Julia
+    // defines as 0. Branch on exactly that pair rather than on every divisor of -1: LLVM
+    // removes the branch when either operand rules the pair out, after which the remainder
+    // can be CSE'd, hoisted, and paired with a division of the same operands.
+    BasicBlock *ovfBB = BasicBlock::Create(ctx.builder.getContext(), "overflow", ctx.f);
     BasicBlock *okBB = BasicBlock::Create(ctx.builder.getContext(), "oksrem", ctx.f);
     BasicBlock *cont = BasicBlock::Create(ctx.builder.getContext(), "after_srem", ctx.f);
     PHINode *ret = PHINode::Create(t, 2);
-    auto divbym1 = ctx.builder.CreateICmpEQ(den, ConstantInt::get(t, -1, true));
-    setName(ctx.emission_context, divbym1, "divbym1");
-    ctx.builder.CreateCondBr(divbym1, m1BB, okBB);
-    ctx.builder.SetInsertPoint(m1BB);
+    Constant *typemin = ConstantInt::get(t, APInt::getSignedMinValue(t->getIntegerBitWidth()));
+    auto overflow = ctx.builder.CreateAnd(
+                        ctx.builder.CreateICmpEQ(den, ConstantInt::get(t, -1, true)),
+                        ctx.builder.CreateICmpEQ(x, typemin));
+    setName(ctx.emission_context, overflow, "srem_overflow");
+    ctx.builder.CreateCondBr(overflow, ovfBB, okBB);
+    ctx.builder.SetInsertPoint(ovfBB);
     ctx.builder.CreateBr(cont);
     ctx.builder.SetInsertPoint(okBB);
     Value *sremval = ctx.builder.CreateSRem(x, den);
     ctx.builder.CreateBr(cont);
     ctx.builder.SetInsertPoint(cont);
-    ret->addIncoming(// rem(typemin, -1) is undefined
-                     ConstantInt::get(t, 0), m1BB);
+    ret->addIncoming(ConstantInt::get(t, 0), ovfBB);
     ret->addIncoming(sremval, okBB);
     setName(ctx.emission_context, ret, "checked_srem");
     ctx.builder.Insert(ret);
@@ -1379,10 +1388,10 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
             }
             Value *tindex;
             if (!x_tindex && x.constant) {
-                x_tindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0x80 | get_box_tindex((jl_datatype_t*)jl_typeof(x.constant), t1));
+                x_tindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), get_box_tindex((jl_datatype_t*)jl_typeof(x.constant), t1));
             }
             if (!y_tindex && y.constant) {
-                y_tindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0x80 | get_box_tindex((jl_datatype_t*)jl_typeof(y.constant), t1));
+                y_tindex = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), get_box_tindex((jl_datatype_t*)jl_typeof(y.constant), t1));
             }
             if (x_tindex && y_tindex) {
                 tindex = ctx.builder.CreateSelect(isfalse, y_tindex, x_tindex);
@@ -1406,7 +1415,6 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
                     ctx.builder.SetInsertPoint(compute);
                     tindex = compute_tindex_unboxed(ctx, x, t1);
                 }
-                tindex = ctx.builder.CreateOr(tindex, ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0x80));
                 compute = ctx.builder.GetInsertBlock(); // could have changed
                 ctx.builder.CreateBr(post);
                 ret->addIncoming(tindex, compute);
@@ -1561,13 +1569,28 @@ static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **ar
 
         // select the appropriate overloaded intrinsic
         std::string intr_name = "julia.cpu.have_fma.";
-        if (dt == jl_float32_type)
+        if (dt == jl_float16_type)
+            intr_name += "f16";
+        else if (dt == jl_float32_type)
             intr_name += "f32";
         else if (dt == jl_float64_type)
             intr_name += "f64";
         else
             return emit_runtime_call(ctx, f, argv, nargs);
 
+        FunctionCallee intr = jl_Module->getOrInsertFunction(intr_name, getInt1Ty(ctx.builder.getContext()));
+        auto ret = ctx.builder.CreateCall(intr);
+        return mark_julia_type(ctx, ret, false, jl_bool_type);
+    }
+
+    case cpu_supports: {
+        ++Emitted_cpu_supports;
+        assert(nargs == 1);
+        const jl_cgval_t &x = argv[0];
+        if (!x.constant || !jl_is_symbol(x.constant))
+            return emit_runtime_call(ctx, f, argv, nargs);
+        std::string intr_name = "julia.cpu.supports.";
+        intr_name += jl_symbol_name((jl_sym_t*)x.constant);
         FunctionCallee intr = jl_Module->getOrInsertFunction(intr_name, getInt1Ty(ctx.builder.getContext()));
         auto ret = ctx.builder.CreateCall(intr);
         return mark_julia_type(ctx, ret, false, jl_bool_type);
@@ -1666,29 +1689,17 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
     case div_float: return math_builder(ctx)().CreateFDiv(x, y);
     case min_float: {
         assert(x->getType() == y->getType());
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee minintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::minimum, ArrayRef<Type*>(t));
-#else
-        FunctionCallee minintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::minimum, ArrayRef<Type*>(t));
-#endif
         return ctx.builder.CreateCall(minintr, {x, y});
     }
     case max_float: {
         assert(x->getType() == y->getType());
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee maxintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::maximum, ArrayRef<Type*>(t));
-#else
-        FunctionCallee maxintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::maximum, ArrayRef<Type*>(t));
-#endif
         return ctx.builder.CreateCall(maxintr, {x, y});
     }
     case min_float_fast: {
         assert(x->getType() == y->getType());
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee minintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::minimum, ArrayRef<Type*>(t));
-#else
-        FunctionCallee minintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::minimum, ArrayRef<Type*>(t));
-#endif
         auto call = ctx.builder.CreateCall(minintr, {x, y});
         auto fmf = call->getFastMathFlags();
         fmf.setFast();
@@ -1697,11 +1708,7 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
     }
     case max_float_fast: {
         assert(x->getType() == y->getType());
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee maxintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::maximum, ArrayRef<Type*>(t));
-#else
-        FunctionCallee maxintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::maximum, ArrayRef<Type*>(t));
-#endif
         auto call = ctx.builder.CreateCall(maxintr, {x, y});
         auto fmf = call->getFastMathFlags();
         fmf.setFast();
@@ -1717,11 +1724,7 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
         assert(z->getType() == y->getType());
         if (t->getScalarType()->isBFloatTy())
             return emit_bfloat_fma(ctx, x, y, z);
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee fmaintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::fma, ArrayRef<Type*>(t));
-#else
-        FunctionCallee fmaintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::fma, ArrayRef<Type*>(t));
-#endif
         return ctx.builder.CreateCall(fmaintr, {x, y, z});
     }
     case muladd_float: {
@@ -1751,11 +1754,7 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
                 (f == checked_smul_int ?
                  Intrinsic::smul_with_overflow :
                  Intrinsic::umul_with_overflow)))));
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee intr = Intrinsic::getOrInsertDeclaration(jl_Module, intr_id, ArrayRef<Type*>(t));
-#else
-        FunctionCallee intr = Intrinsic::getDeclaration(jl_Module, intr_id, ArrayRef<Type*>(t));
-#endif
         Value *tupval = ctx.builder.CreateCall(intr, {x, y});
 
         jl_value_t *params[2];
@@ -1768,7 +1767,7 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
     }
 
     case checked_sdiv_int: {
-        Value *typemin = ctx.builder.CreateShl(ConstantInt::get(t, 1), t->getPrimitiveSizeInBits() - 1);
+        Constant *typemin = ConstantInt::get(t, APInt::getSignedMinValue(t->getIntegerBitWidth()));
         auto cond = ctx.builder.CreateAnd(
                         ctx.builder.CreateICmpNE(y, ConstantInt::get(t, 0)),
                         ctx.builder.CreateOr(
@@ -1866,54 +1865,30 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
         }
     }
     case bswap_int: {
-#if JL_LLVM_VERSION >= 200000
-        FunctionCallee bswapintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::bswap, ArrayRef<Type*>(t)); //TODO: Move to deduction guides
-#else
-        FunctionCallee bswapintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::bswap, ArrayRef<Type*>(t)); //TODO: Move to deduction guides
-#endif
-        return ctx.builder.CreateCall(bswapintr, x);                                                           // when we drop LLVM 15
+        FunctionCallee bswapintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::bswap, ArrayRef<Type*>(t));
+        return ctx.builder.CreateCall(bswapintr, x);
     }
     case ctpop_int: {
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee ctpopintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::ctpop, ArrayRef<Type*>(t));
-#else
-        FunctionCallee ctpopintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::ctpop, ArrayRef<Type*>(t));
-#endif
         return ctx.builder.CreateCall(ctpopintr, x);
     }
     case ctlz_int: {
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee ctlz = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::ctlz, ArrayRef<Type*>(t));
-#else
-        FunctionCallee ctlz = Intrinsic::getDeclaration(jl_Module, Intrinsic::ctlz, ArrayRef<Type*>(t));
-#endif
         y = ConstantInt::get(getInt1Ty(ctx.builder.getContext()), 0);
         return ctx.builder.CreateCall(ctlz, {x, y});
     }
     case cttz_int: {
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee cttz = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::cttz, ArrayRef<Type*>(t));
-#else
-        FunctionCallee cttz = Intrinsic::getDeclaration(jl_Module, Intrinsic::cttz, ArrayRef<Type*>(t));
-#endif
         y = ConstantInt::get(getInt1Ty(ctx.builder.getContext()), 0);
         return ctx.builder.CreateCall(cttz, {x, y});
     }
 
     case abs_float: {
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee absintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::fabs, ArrayRef<Type*>(t));
-#else
-        FunctionCallee absintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::fabs, ArrayRef<Type*>(t));
-#endif
         return ctx.builder.CreateCall(absintr, x);
     }
     case copysign_float: {
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee copyintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::copysign, ArrayRef<Type*>(t));
-#else
-        FunctionCallee copyintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::copysign, ArrayRef<Type*>(t));
-#endif
         return ctx.builder.CreateCall(copyintr, {x, y});
     }
     case flipsign_int: {
@@ -1926,57 +1901,33 @@ static Value *emit_untyped_intrinsic(jl_codectx_t &ctx, intrinsic f, ArrayRef<Va
         }
         if (cy) {
             APInt iy = cy->getValue();
-            return iy.isNonNegative() ? x : ctx.builder.CreateSub(ConstantInt::get(t, 0), x);
+            return iy.isNonNegative() ? x : ctx.builder.CreateNeg(x);
         }
         Value *tmp = ctx.builder.CreateAShr(y, ConstantInt::get(t, cast<IntegerType>(t)->getBitWidth() - 1));
         return ctx.builder.CreateXor(ctx.builder.CreateAdd(x, tmp), tmp);
     }
     case ceil_llvm: {
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee ceilintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::ceil, ArrayRef<Type*>(t));
-#else
-        FunctionCallee ceilintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::ceil, ArrayRef<Type*>(t));
-#endif
         return ctx.builder.CreateCall(ceilintr, x);
     }
     case floor_llvm: {
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee floorintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::floor, ArrayRef<Type*>(t));
-#else
-        FunctionCallee floorintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::floor, ArrayRef<Type*>(t));
-#endif
         return ctx.builder.CreateCall(floorintr, x);
     }
     case trunc_llvm: {
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee truncintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::trunc, ArrayRef<Type*>(t));
-#else
-        FunctionCallee truncintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::trunc, ArrayRef<Type*>(t));
-#endif
         return ctx.builder.CreateCall(truncintr, x);
     }
     case rint_llvm: {
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee rintintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::rint, ArrayRef<Type*>(t));
-#else
-        FunctionCallee rintintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::rint, ArrayRef<Type*>(t));
-#endif
         return ctx.builder.CreateCall(rintintr, x);
     }
     case sqrt_llvm: {
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee sqrtintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::sqrt, ArrayRef<Type*>(t));
-#else
-        FunctionCallee sqrtintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::sqrt, ArrayRef<Type*>(t));
-#endif
         return ctx.builder.CreateCall(sqrtintr, x);
     }
     case sqrt_llvm_fast: {
-#if JL_LLVM_VERSION >= 200000
         FunctionCallee sqrtintr = Intrinsic::getOrInsertDeclaration(jl_Module, Intrinsic::sqrt, ArrayRef<Type*>(t));
-#else
-        FunctionCallee sqrtintr = Intrinsic::getDeclaration(jl_Module, Intrinsic::sqrt, ArrayRef<Type*>(t));
-#endif
         return math_builder(ctx, true)().CreateCall(sqrtintr, x);
     }
 

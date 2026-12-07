@@ -257,35 +257,17 @@ function gen_call(fcn, args, where_params, kws; use_signature_tuple::Bool, not_a
 end
 
 function expand_ref_begin_end!(f::Function, ex, __module__::Module)
+    @assert ex isa Expr && ex.head === :ref "expected :ref"
     arr = ex.args[1]
-    args = copy(ex.args)
+    # We expect a :ref if and only if no begin/ends were found
     new = replace_ref_begin_end!(__module__, ex)
-    modified = ex.args .≠ args
-    if any(modified) && (isexpr(arr, :(::), 1) || isexpr(arr, :(::), 2) || isexpr(arr, :..., 1))
-        return Expr(:call, :error, "`begin` or `end` cannot be used with a type-annotated left-hand side argument for an indexing syntax")
+    isexpr(new, :ref) && return f(new)
+    if isexpr(arr, :(::), 1) || isexpr(arr, :(::), 2) || isexpr(arr, :..., 1)
+        return Expr(:call, error, "`begin` or `end` cannot be used with a type-annotated left-hand side argument for an indexing syntax")
     end
-    call = f(ex)
-    !any(modified) && return call
-    fixup_hygiene_for_ref_temporary!(new)
-    # We have to mutate `ex`, then return `new` which evaluates `arr` before use.
-    ex.head = call.head
-    ex.args = call.args
-    return new
-end
-
-function fixup_hygiene_for_ref_temporary!(ex)
-    # Match the local variable `##S#...` so we may escape its definition.
-    # We don't want to use `escs = 1` in `replace_ref_begin_end_!` because
-    # then we delegate escaping to this function, whereas we otherwise manage
-    # ourselves the escaping in all other code paths.
-    isexpr(ex, :block) || return
-    decl = ex.args[1]
-    isexpr(decl, :local, 1) || return
-    assignment = decl.args[1]
-    isexpr(assignment, :(=), 2) || return
-    variable = assignment.args[1]
-    startswith(string(variable), "##S#") || return
-    decl.args[1] = esc(assignment)
+    ref = pop!(new.args)
+    @assert ref isa Expr && ref.head === :ref "expected :ref"
+    return Expr(:block, esc(new), f(ref))
 end
 
 is_code_macro(fcn) = startswith(string(fcn), "code_")
@@ -405,9 +387,8 @@ function gen_call_with_extracted_types(__module__, fcn, ex0, kws = Expr[]; is_so
             if length(ex0.args) != 2
                 return Expr(:call, :error, "ill-formed do call")
             end
-            i = findlast(@nospecialize(a)->(isexpr(a, :kw) || isexpr(a, :parameters)), ex0.args[1].args)
             args = copy(ex0.args[1].args)
-            insert!(args, (isnothing(i) ? 2 : 1+i::Int), ex0.args[2])
+            insert!(args, isexpr(get(args, 2, nothing), :parameters) ? 3 : 2, ex0.args[2])
             ex0 = Expr(:call, args...)
         end
         if is_broadcasting_expr(ex0) && !is_source_reflection
@@ -668,14 +649,16 @@ for fname in [:which, :less, :edit, :functionloc, :methods]
     end
 end
 
-for fname in [:code_warntype, :code_llvm, :code_native,
-              :infer_return_type, :infer_effects, :infer_exception_type]
+for f in Any[code_warntype, code_llvm, code_native, infer_return_type, infer_effects,
+             infer_exception_type]
+    fname = nameof(f)
     @eval macro ($fname)(ex0...)
         gen_call_with_extracted_types_and_kwargs(__module__, $(QuoteNode(fname)), ex0; is_source_reflection = false, use_signature_tuple = $(in(fname, [:code_warntype, :code_llvm, :code_native])))
     end
 end
 
-for fname in [:code_typed, :code_lowered, :code_ircode]
+for f in Any[code_typed, code_lowered, code_ircode]
+    fname = nameof(f)
     @eval macro ($fname)(ex0...)
         thecall = gen_call_with_extracted_types_and_kwargs(__module__, $(QuoteNode(fname)), ex0; is_source_reflection = false, use_signature_tuple = true)
         quote
@@ -781,7 +764,11 @@ See also: [`code_lowered`](@ref), [`@code_warntype`](@ref), [`@code_typed`](@ref
     @code_warntype
 
 Evaluates the arguments to the function or macro call, determines their types, and calls
-[`code_warntype`](@ref) on the resulting expression.
+[`code_warntype`](@ref) on the resulting expression. Use the optional argument `optimize` with
+
+    @code_warntype optimize=true foo(x)
+
+to also apply additional optimizations, such as inlining (the default is `optimize=false`).
 
 See also: [`code_warntype`](@ref), [`@code_typed`](@ref), [`@code_lowered`](@ref), [`@code_llvm`](@ref), [`@code_native`](@ref).
 """
@@ -872,8 +859,12 @@ julia> @time_imports using CSV
 A macro to execute an expression and show any methods that were compiled (or recompiled in yellow),
 like the julia args `--trace-compile=stderr --trace-compile-timing` but specifically for a call.
 
+The system may look inside the `@trace_compile` expression and compile some of the called
+code before execution of the top-level expression begins. That compilation is not shown.
+To include it, use `@trace_compile @eval ...` as in the example below.
+
 ```julia-repl
-julia> @trace_compile rand(2,2) * rand(2,2)
+julia> @trace_compile @eval rand(2,2) * rand(2,2)
 #=   39.1 ms =# precompile(Tuple{typeof(Base.rand), Int64, Int64})
 #=  102.0 ms =# precompile(Tuple{typeof(Base.:(*)), Array{Float64, 2}, Array{Float64, 2}})
 2×2 Matrix{Float64}:

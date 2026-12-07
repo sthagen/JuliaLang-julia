@@ -145,9 +145,6 @@
     XX(jl_gc_counted_free_with_size) \
     XX(jl_gc_counted_malloc) \
     XX(jl_gc_counted_realloc_with_old_size) \
-    XX(jl_gmp_counted_free_with_size) \
-    XX(jl_gmp_counted_malloc) \
-    XX(jl_gmp_counted_realloc_with_old_size) \
     XX(jl_gc_diff_total_bytes) \
     XX(jl_gc_enable) \
     XX(jl_gc_enable_conservative_gc_support) \
@@ -215,6 +212,7 @@
     XX(jl_get_julia_bindir) \
     XX(jl_get_libjulia_internal_path) \
     XX(jl_get_module_compile) \
+    XX(jl_get_module_edition) \
     XX(jl_get_module_infer) \
     XX(jl_get_module_of_binding) \
     XX(jl_get_module_optlevel) \
@@ -288,10 +286,7 @@
     XX(jl_is_in_pure_context) \
     XX(jl_is_memdebug) \
     XX(jl_is_not_broken_subtype) \
-    XX(jl_is_operator) \
     XX(jl_is_task_started) \
-    XX(jl_is_unary_and_binary_operator) \
-    XX(jl_is_unary_operator) \
     XX(jl_lazy_load_and_lookup) \
     XX(jl_load) \
     XX(jl_load_) \
@@ -358,7 +353,6 @@
     XX(jl_object_id) \
     XX(jl_object_id_) \
     XX(jl_obvious_subtype) \
-    XX(jl_operator_precedence) \
     XX(jl_parse) \
     XX(jl_parse_opts) \
     XX(jl_pathname_for_handle) \
@@ -412,6 +406,7 @@
     XX(jl_set_global) \
     XX(jl_set_istopmod) \
     XX(jl_set_module_compile) \
+    XX(jl_set_module_edition) \
     XX(jl_set_module_infer) \
     XX(jl_set_module_nospecialize) \
     XX(jl_set_module_optlevel) \
@@ -426,6 +421,13 @@
     XX(jl_set_zero_subnormals) \
     XX(jl_sigatomic_begin) \
     XX(jl_sigatomic_end) \
+    XX(jl_signal_is_reserved) \
+    XX(jl_signal_name) \
+    XX(jl_signal_take_pending) \
+    XX(jl_signal_watch_start) \
+    XX(jl_signal_watch_stop) \
+    XX(jl_sigrtmax) \
+    XX(jl_sigrtmin) \
     XX(jl_spawn) \
     XX(jl_sparam_slot_value) \
     XX(jl_specializations_get_linfo) \
@@ -519,6 +521,7 @@
 
 #define JL_RUNTIME_EXPORTED_FUNCS_WIN(XX) \
     XX(jl_setjmp) \
+    XX(jl_win_filename_matches) \
 
 // use YY instead of XX to avoid jl -> ijl renaming in libjulia-codegen
 #define JL_CODEGEN_EXPORTED_FUNCS(YY) \
@@ -530,11 +533,12 @@
     YY(jl_get_llvm_module) \
     YY(jl_get_LLVM_VERSION) \
     YY(jl_dump_native) \
+    YY(jl_free_native) \
+    YY(jl_native_code_is_empty) \
     YY(jl_get_llvm_gvs) \
     YY(jl_get_llvm_gv_inits) \
     YY(jl_get_llvm_external_fns) \
     YY(jl_get_llvm_cis) \
-    YY(jl_get_llvm_mi_cache_order) \
     YY(jl_dump_function_asm) \
     YY(jl_LLVMCreateDisasm) \
     YY(jl_LLVMDisasmInstruction) \
@@ -550,9 +554,12 @@
     YY(jl_objcache_kv_get) \
     YY(jl_objcache_kv_put) \
     YY(jl_objcache_kv_enabled) \
+    YY(jl_objcache_prune) \
+    YY(jl_objcache_compact) \
     YY(jl_create_native) \
     YY(jl_dump_compiles) \
     YY(jl_dump_emitted_mi_name) \
+    YY(jl_set_debuginfo_source_paths) \
     YY(jl_dump_llvm_opt) \
     YY(jl_dump_fptr_asm) \
     YY(jl_emit_native) \
@@ -565,6 +572,7 @@
     YY(jl_jit_abi_converter) \
     YY(jl_jit_register_ci) \
     YY(jl_jit_unregister_ci) \
+    YY(jl_jit_link_deferred_stubs) \
     YY(JLJITGetLLVMOrcExecutionSession) \
     YY(JLJITGetJuliaOJIT) \
     YY(JLJITCreateJITDylib) \

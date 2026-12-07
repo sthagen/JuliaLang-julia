@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <ctype.h>
 #include <signal.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -106,6 +107,69 @@ JL_DLLEXPORT int32_t jl_nb_available(ios_t *s)
 JL_DLLEXPORT char *jl_uv_fs_t_ptr(uv_fs_t *req) { return (char*)req->ptr; }
 JL_DLLEXPORT char *jl_uv_fs_t_path(uv_fs_t *req) { return (char*)req->path; }
 
+// --- streaming directory iteration ---
+// These wrap libuv's opendir/readdir/closedir so Julia does not depend on the uv_dir_t layout.
+
+JL_DLLEXPORT int jl_uv_fs_opendir(const char *path, uv_dir_t **dir_out) JL_CANSAFEPOINT
+{
+    jl_task_t *ct = jl_current_task;
+    uv_fs_t req;
+    JL_SIGATOMIC_BEGIN();
+    int8_t gc_state = jl_gc_safe_enter(ct->ptls);
+    int ret = uv_fs_opendir(unused_uv_loop_arg, &req, path, NULL);
+    jl_gc_safe_leave(ct->ptls, gc_state);
+    *dir_out = ret < 0 ? NULL : (uv_dir_t*)req.ptr;
+    uv_fs_req_cleanup(&req);
+    JL_SIGATOMIC_END();
+    return ret;
+}
+
+// Read one entry and return its name as a String, storing the entry type in *status.
+// Returns nothing at end of directory (*status == 0) or on error (*status is the libuv error code).
+JL_DLLEXPORT jl_value_t *jl_uv_fs_readdir1(uv_dir_t *dir, int *status) JL_CANSAFEPOINT
+{
+    jl_task_t *ct = jl_current_task;
+    uv_fs_t req;
+    uv_dirent_t ent = { NULL, UV_DIRENT_UNKNOWN };
+    jl_value_t *name = jl_nothing;
+    dir->dirents = &ent;
+    dir->nentries = 1;
+    JL_SIGATOMIC_BEGIN();
+    int8_t gc_state = jl_gc_safe_enter(ct->ptls);
+    int ret = uv_fs_readdir(unused_uv_loop_arg, &req, dir, NULL);
+    jl_gc_safe_leave(ct->ptls, gc_state);
+    JL_SIGATOMIC_END();
+    JL_GC_PUSH1(&name);
+    if (ret > 0) {
+        // Allocation is not allowed while signals are deferred. If it throws, only this entry's name leaks.
+        name = jl_cstr_to_string(ent.name);
+        *status = ent.type;
+    }
+    else {
+        *status = ret;
+    }
+    JL_SIGATOMIC_BEGIN();
+    uv_fs_req_cleanup(&req);
+    JL_SIGATOMIC_END();
+    JL_GC_POP();
+    dir->dirents = NULL;
+    dir->nentries = 0;
+    return name;
+}
+
+JL_DLLEXPORT int jl_uv_fs_closedir(uv_dir_t *dir) JL_CANSAFEPOINT
+{
+    jl_task_t *ct = jl_current_task;
+    uv_fs_t req;
+    JL_SIGATOMIC_BEGIN();
+    int8_t gc_state = jl_gc_safe_enter(ct->ptls);
+    int ret = uv_fs_closedir(unused_uv_loop_arg, &req, dir, NULL);
+    jl_gc_safe_leave(ct->ptls, gc_state);
+    uv_fs_req_cleanup(&req);
+    JL_SIGATOMIC_END();
+    return ret;
+}
+
 // --- stat ---
 JL_DLLEXPORT int jl_sizeof_stat(void) { return sizeof(uv_stat_t); }
 
@@ -134,6 +198,24 @@ JL_DLLEXPORT int32_t jl_lstat(const char *path, char *statbuf)
     uv_fs_req_cleanup(&req);
     return ret;
 }
+
+#ifdef _OS_WINDOWS_
+// Compare `name` with the case-preserved basename of `path`.
+// Return 1 for a match, 0 for a mismatch or missing entry, and -1 for other lookup errors.
+JL_DLLEXPORT int jl_win_filename_matches(const wchar_t *path, const wchar_t *name) JL_NOTSAFEPOINT
+{
+    WIN32_FIND_DATAW entry;
+    // GetLongPathNameW only resolves case for components that could be 8.3 short names.
+    HANDLE handle = FindFirstFileExW(path, FindExInfoBasic, &entry, FindExSearchNameMatch, NULL, 0);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+    }
+    FindClose(handle);
+    // Wildcards in the query cannot match the literal filename in this comparison.
+    return wcscmp(entry.cFileName, name) == 0;
+}
+#endif
 
 JL_DLLEXPORT int32_t jl_fstat(uv_os_fd_t fd, char *statbuf)
 {
@@ -445,12 +527,53 @@ JL_DLLEXPORT int jl_cpu_threads(void) JL_NOTSAFEPOINT
 #endif
 }
 
+// Parse `JULIA_CPU_THREADS` like `tryparse(Int, ...)` does in `Sys.__init__`;
+// returns 0 for invalid values, which Base already warns about. Digits are
+// parsed by hand because `strtol` accepts prefixes and signs of its own.
+static int parse_cpu_threads(const char *cp) JL_NOTSAFEPOINT
+{
+    while (isspace((unsigned char)*cp))
+        cp++;
+    if (*cp == '+')
+        cp++;
+    int base = 10;
+    if (cp[0] == '0' && (cp[1] == 'x' || cp[1] == 'o' || cp[1] == 'b')) {
+        base = cp[1] == 'x' ? 16 : cp[1] == 'o' ? 8 : 2;
+        cp += 2;
+    }
+    const char *digits = cp;
+    int64_t n = 0;
+    for (; *cp; cp++) {
+        unsigned char c = *cp;
+        int d = isdigit(c) ? c - '0' : isxdigit(c) ? tolower(c) - 'a' + 10 : base;
+        if (d >= base)
+            break;
+        n = n * base + d;
+        if (n > INT_MAX) // larger than any CPU count
+            return 0;
+    }
+    if (cp == digits)
+        return 0;
+    while (isspace((unsigned char)*cp))
+        cp++;
+    return *cp == '\0' ? (int)n : 0;
+}
+
 JL_DLLEXPORT int jl_effective_threads(void) JL_NOTSAFEPOINT
 {
-    // We want the more conservative estimate of the two.
-    int cpu_threads = jl_cpu_threads();
+    // Minimum of the hardware CPU count, the OS limits (affinity, CPU quota) and a
+    // valid JULIA_CPU_THREADS, matching `Sys.EFFECTIVE_CPU_THREADS`.
+    int n = jl_cpu_threads();
     int available_parallelism = uv_available_parallelism();
-    return available_parallelism < cpu_threads ? available_parallelism : cpu_threads;
+    if (available_parallelism < n)
+        n = available_parallelism;
+    const char *cp = getenv(CPU_THREADS_NAME);
+    if (cp) {
+        int env_threads = parse_cpu_threads(cp);
+        if (env_threads > 0 && env_threads < n)
+            n = env_threads;
+    }
+    return n;
 }
 
 // -- precompile jobserver --
@@ -497,12 +620,23 @@ JL_DLLEXPORT const char *jl_precompile_jobserver_create(int ntokens) JL_NOTSAFEP
     uv_mutex_lock(&jl_precompile_jobserver_lock);
     const char *name = NULL;
     if (!JL_PRECOMPILE_JOBSERVER_ACTIVE()) {
-        unsigned counter = ++jl_precompile_jobserver_counter;
 #ifdef _OS_WINDOWS_
-        snprintf(jl_precompile_jobserver_name, sizeof(jl_precompile_jobserver_name),
-                 "jl_pc_%lu_%u", (unsigned long)GetCurrentProcessId(), counter);
-        jl_precompile_jobserver_sem = CreateSemaphoreA(NULL, ntokens, ntokens, jl_precompile_jobserver_name);
+        // Windows reuses PIDs, and the pool of an exited process lives on while any of
+        // its workers still holds it. CreateSemaphore opens such a pool, with whatever
+        // tokens it has left, instead of failing, so move on to a name nobody holds.
+        for (int attempt = 0; attempt < 16; attempt++) {
+            unsigned counter = ++jl_precompile_jobserver_counter;
+            snprintf(jl_precompile_jobserver_name, sizeof(jl_precompile_jobserver_name),
+                     "jl_pc_%lu_%u", (unsigned long)GetCurrentProcessId(), counter);
+            HANDLE sem = CreateSemaphoreA(NULL, ntokens, ntokens, jl_precompile_jobserver_name);
+            if (sem == NULL || GetLastError() != ERROR_ALREADY_EXISTS) {
+                jl_precompile_jobserver_sem = sem;
+                break;
+            }
+            CloseHandle(sem);
+        }
 #else
+        unsigned counter = ++jl_precompile_jobserver_counter;
         // Name must start with '/' and stay short (macOS limits names to ~31 chars).
         snprintf(jl_precompile_jobserver_name, sizeof(jl_precompile_jobserver_name),
                  "/jl_pc_%ld_%u", (long)getpid(), counter);
